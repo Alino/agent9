@@ -49,17 +49,35 @@ idx256_to_16(int idx)
 	return rgb_to_16(l, l, l);
 }
 
+/* Dark grey text would become black, invisible on the background: use the
+ * muted colour instead. */
+static int
+fg16(int idx, int r, int g, int b)
+{
+	return idx == 0 && r+g+b >= 3*0x28 ? 8 : idx;
+}
+
 static int
 color_to_idx(VTermColor *c, int isfg)
 {
+	int i, l;
+
 	if(VTERM_COLOR_IS_DEFAULT_FG(c))
 		return DEF_FG;
 	if(VTERM_COLOR_IS_DEFAULT_BG(c))
 		return DEF_BG;
 	if(VTERM_COLOR_IS_INDEXED(c))
-		return idx256_to_16(c->indexed.idx);
+	{
+		i = c->indexed.idx;
+		l = i >= 232 ? (i-232)*10 + 8 : i >= 16 ? 0x28 : 0;
+		if(i == 16) l = 0;
+		return isfg ? fg16(idx256_to_16(i), l, l, l) : idx256_to_16(i);
+	}
 	if(VTERM_COLOR_IS_RGB(c))
-		return rgb_to_16(c->rgb.red, c->rgb.green, c->rgb.blue);
+	{
+		i = rgb_to_16(c->rgb.red, c->rgb.green, c->rgb.blue);
+		return isfg ? fg16(i, c->rgb.red, c->rgb.green, c->rgb.blue) : i;
+	}
 	return isfg ? DEF_FG : DEF_BG;
 }
 
