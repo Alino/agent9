@@ -10,6 +10,7 @@ long strtol(const char*, char**, int); unsigned long strtoul(const char*, char**
  * grows). free() is a no-op for now (a free-list is the next refinement). */
 extern char end[];
 extern long n9_brk(void *);
+extern long n9_segfree(void *, unsigned long);
 static char *cur_brk = 0;
 static char *brk_base = 0;
 
@@ -323,6 +324,13 @@ void free(void *p){
 		size_t bytes = (nu - 1) * sizeof(Header);
 		if(bytes > MC_MAX && (bytes & (bytes - 1)) == 0){
 			int k = __builtin_ctzll((unsigned long long)bytes);
+			/* From 1 MB up, give the pages back; the list link needs only the
+			 * first one. Below that the refaults would cost more than they save. */
+			if(k >= 20){
+				unsigned long a = ((unsigned long)p + sizeof(void *) + 4095) & ~4095UL;
+				unsigned long z = ((unsigned long)p + bytes) & ~4095UL;
+				n9_segfree((void *)a, z - a);
+			}
 			mlock(); *(void **)p = g_big[k]; g_big[k] = p; munlock();
 			return;
 		}

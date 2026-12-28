@@ -440,7 +440,18 @@ int mprotect(void *p, n9size_t len, int prot) {
 	 * this; sub-RW narrowing is unenforceable (see above) but we don't fail it. */
 	return 0;
 }
-int madvise(void *p, n9size_t len, int adv) { (void)p; (void)len; (void)adv; return 0; }
+/* MADV_DONTNEED is a promise about memory, not a hint one may ignore: a garbage
+ * collector that hands blocks back this way otherwise never shrinks. segfree(2)
+ * does exactly this (the pages go, and read as zeros afterwards). Whole pages
+ * inside the range only. Not for shm9's segments (0x2000.. to 0x4000..): on
+ * shared memory DONTNEED must not destroy the contents. Other advice is a hint. */
+int madvise(void *p, n9size_t len, int adv) {
+	extern long n9_segfree(void *, unsigned long);
+	unsigned long a = ((unsigned long)p + 4095) & ~4095UL, z = ((unsigned long)p + len) & ~4095UL;
+	if (adv == 4 /*MADV_DONTNEED*/ && z > a && !(a >= 0x200000000000UL && a < 0x400000000000UL))
+		n9_segfree((void *)a, z - a);
+	return 0;
+}
 int msync(void *p, n9size_t len, int fl) { (void)p; (void)len; (void)fl; return 0; }
 
 extern const char *cc9_exitstr(int);
