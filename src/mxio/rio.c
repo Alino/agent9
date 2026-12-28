@@ -633,7 +633,7 @@ mousethread(void*)
 								} else {
 									wu->savedrect = wu->screenr;
 									target = screen->r;
-									target.max.y -= 30;
+									target.max.y -= font->height+12 > 30 ? font->height+12 : 30;
 									wu->maximized = 1;
 								}
 								ni = allocwindow(wscreen, target, Refbackup, DNofill);
@@ -701,10 +701,10 @@ mousethread(void*)
 								winput->maximized = 0;
 							} else {
 								/* save current, go fullscreen.
-								 * Reserve 30px at bottom for xena-panel. */
+								 * Leave room at the bottom for xena-panel (its PanelH). */
 								winput->savedrect = winput->screenr;
 								target = screen->r;
-								target.max.y -= 30;
+								target.max.y -= font->height+12 > 30 ? font->height+12 : 30;
 								winput->maximized = 1;
 							}
 							/* allocwindow new backing image — same pattern as wctl.c */

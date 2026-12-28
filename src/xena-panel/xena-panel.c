@@ -19,7 +19,6 @@
 #include <keyboard.h>
 
 enum {
-	PanelH      = 30,           /* panel height */
 	StartBtnW   = 60,           /* Start button width */
 	ClockW      = 70,           /* clock area width */
 	WinBtnMaxW  = 160,          /* max width per window button */
@@ -27,6 +26,7 @@ enum {
 	BtnPad      = 4,
 	Refresh     = 500,          /* ms between refresh */
 	MaxWindows  = 32,
+	MenuH       = 234,          /* launcher: header, 9 items, borders and titlebar */
 };
 
 typedef struct WinEntry WinEntry;
@@ -49,9 +49,33 @@ Font   *bigfont;
 WinEntry  wins[MaxWindows];
 int       nwins;
 Rectangle startbtnr;    /* Start button bounds */
+/* mxio refuses windows lower than a line of text and its borders */
+#define PanelH (font->height+12 > 30 ? font->height+12 : 30)
+Rectangle scr;          /* the window manager's area */
 
 Mousectl *mc;
 Keyboardctl *kc;
+
+/* The window manager's whole area: the full screen, or the inside of the
+ * window that mxio itself runs in. wctl counts from its corner. */
+Rectangle
+screenrect(void)
+{
+	char hdr[5*12+1], *f[5];
+	int fd, n;
+
+	n = 0;
+	if((fd = open("/dev/screen", OREAD)) >= 0){
+		n = readn(fd, hdr, 5*12);
+		close(fd);
+	}
+	if(n == 5*12){
+		hdr[n] = 0;
+		if(tokenize(hdr, f, nelem(f)) == 5)
+			return Rect(0, 0, atoi(f[3])-atoi(f[1]), atoi(f[4])-atoi(f[2]));
+	}
+	return Rect(0, 0, 1024, 768);
+}
 
 /* Write `current -id N` to /dev/wctl to bring window N to front.
  * Using -id explicitly avoids any ambiguity about which window the
@@ -156,11 +180,9 @@ spawnlauncher(void)
 {
 	int fd, n;
 	char cmd[256];
-	int screenH = 768;
-	int menuH   = 220;
 	int menuW   = 200;
-	int miny    = screenH - PanelH - menuH;
-	int maxy    = screenH - PanelH;
+	int maxy    = scr.max.y - PanelH;
+	int miny    = maxy - MenuH;
 	int dfd, existing;
 	char dbg[256];
 
@@ -190,7 +212,7 @@ spawnlauncher(void)
 	}
 	n = snprint(cmd, sizeof cmd,
 		"new -pid 0 -r %d %d %d %d /bin/launcher\n",
-		0, miny, menuW, maxy);
+		scr.min.x, miny, scr.min.x + menuW, maxy);
 	n = write(fd, cmd, strlen(cmd));
 	close(fd);
 
@@ -269,32 +291,10 @@ moveself(void)
 {
 	int fd, n;
 	char buf[256];
-	int screenW, screenH;
 	Rectangle r;
 
-	/* read /dev/screen to discover screen size — fallback to assumption */
-	screenW = 1024;
-	screenH = 768;
-
-	fd = open("/dev/screen", OREAD);
-	if(fd >= 0){
-		/* /dev/screen starts with a 5*12 byte header containing chan + rect */
-		char hdr[5*12+1];
-		n = read(fd, hdr, sizeof hdr - 1);
-		close(fd);
-		if(n >= 5*12){
-			hdr[5*12] = 0;
-			/* fields are 12-char ascii decimals: chan, r.min.x, r.min.y, r.max.x, r.max.y */
-			char field[13];
-			memcpy(field, hdr+12, 12); field[12] = 0;
-			/* skip — chan field is non-numeric format. just use defaults */
-		}
-	}
-
-	r.min.x = 0;
-	r.max.x = screenW;
-	r.min.y = screenH - PanelH;
-	r.max.y = screenH;
+	r = scr = screenrect();
+	r.min.y = r.max.y - PanelH;
 
 	fd = open("/dev/wctl", OWRITE);
 	if(fd < 0){
@@ -515,6 +515,8 @@ ticker(void *)
 {
 	for(;;){
 		sleep(Refresh);
+		if(!eqrect(scr, screenrect()))
+			moveself();
 		readwins();
 		redraw();
 	}
