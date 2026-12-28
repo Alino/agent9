@@ -11,6 +11,7 @@
 - [[winxp-visual-spec]] — WinXP Luna color values, dimensions, button shapes
 - [[xena-panel-design]] — Taskbar daemon — verified v0.1 with Start, window list, clock + launcher
 - [[build-toolchain]] — Cross-build Mac→9front: hget over HTTP, mk, rc shell gotchas
+- [[cc9-poll-fds]] — cc9 poll layer: who owns which fd, and why close, fork and SOCK_NONBLOCK must follow the same rules
 - [[python3-on-plan9]] — CPython 3.11 port strategy + parity harness: state of the art (jas 2.7, no Py3 today), APE env recon (no dlfcn → static modules, no pthread → Plan 9 thread backend, only 12 APE utils → bypass configure), reference baseline 38,259 testcases, Hermes Rust-dep blocker
 - [[testing-harness]] — QMP mouse/keyboard, screendump+vision loop, listen1 pitfalls
 - [[browser-webview-plan9]] — Browser engine + zero-native WebView runtime on Plan 9: phased build plan, engine comparison, WPT test strategy
