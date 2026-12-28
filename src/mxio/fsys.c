@@ -329,8 +329,8 @@ skipdir(char *name)
 	/* don't serve these if it's provided in the environment */
 	if(snarffd>=0 && strcmp(name, "snarf")==0)
 		return 1;
-	if(gotscreen && strcmp(name, "screen")==0)
-		return 1;
+	/* rio hides its screen file when there already is one; mxio always serves
+	 * its own, so that xena-panel sees the size of the area it is in. */
 	if(!servekbd && strcmp(name, "kbd")==0)
 		return 1;
 	return 0;
