@@ -795,7 +795,10 @@ int    fork(void) {
 			return -1;
 		}
 	}
+	extern void cc9_poll_fork_begin(void), cc9_poll_fork_end(void);
+	cc9_poll_fork_begin();                    /* no fd may change hands while the tables are copied */
 	int pid = (int)n9_rfork(N9_RFPROC|N9_RFFDG|N9_RFENVG);
+	if (pid != 0) cc9_poll_fork_end();        /* the child resets the lock below */
 	if (pid > 0) cc9_reap_forked(pid);
 	else if (pid == 0) {
 		cc9_reap_child_reset();                  /* copied tables describe the parent's kids */

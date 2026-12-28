@@ -310,8 +310,11 @@ static void *reader_main(void *arg){
 	/* dead (fd closed under us): the slot is freed by whoever set dead once
 	 * BOTH threads are gone; here just drop our claim. eof/err: keep the slot
 	 * so cc9_poll_read can report 0/-1 until close() reclaims it. */
-	if(p->rfd >= 0 && p->rfd != p->fd) n9_close(p->rfd);   /* release the private dup we owned */
+	/* Close and forget the private dup in ONE step under tab_lock, which fork()
+	 * takes too: closed but still in the table, its number could be given to a
+	 * new pipe, and a child forked in that instant would close the pipe. */
 	n9_semacquire(&tab_lock, 1);
+	if(p->rfd >= 0 && p->rfd != p->fd) n9_close(p->rfd);   /* release the private dup we owned */
 	p->reader = 0;
 	p->rfd = -1;
 	if(p->dead && !p->writer) p->fd = -1;
@@ -346,8 +349,8 @@ static void *writer_main(void *arg){
 		n9_semrelease(&p->wdrain, 1);     /* wake a close-flush waiter */
 		if(r <= 0) break;
 	}
+	n9_semacquire(&tab_lock, 1);    /* close + forget in one step, as in reader_main */
 	if(p->wfd >= 0 && p->wfd != p->fd) n9_close(p->wfd);
-	n9_semacquire(&tab_lock, 1);
 	p->wfd = -1;
 	p->writer = 0;
 	if(p->dead && !p->reader) p->fd = -1;
@@ -603,12 +606,16 @@ void cc9_poll_close_cloexec(void){
 	 * RPC pipe on the way through execve, the server read EOF and exited, and
 	 * the client tore the UI down having painted nothing but its init sequence. */
 	for(int i = 0; i < PFD_MAX; i++){
-		if(tab[i].fd >= 0 && (tab[i].flags & O_CLOEXEC)){
+		if(tab[i].fd >= 0 && !tab[i].dead && (tab[i].flags & O_CLOEXEC)){
 			n9_close(tab[i].fd);
 			tab[i].fd = -1;
 		}
 	}
 }
+
+/* fork() holds the table still while the child's copy is made. */
+void cc9_poll_fork_begin(void){ n9_semacquire(&tab_lock, 1); }
+void cc9_poll_fork_end(void){ n9_semrelease(&tab_lock, 1); }
 
 /* Called in the fork CHILD, before any file actions run. The child inherited a
  * copy of the table plus real open dups, but none of the reader/writer threads
@@ -617,6 +624,7 @@ void cc9_poll_close_cloexec(void){
  * a slot left claiming reader=1 has nobody filling its ring, so the first read
  * would block forever. */
 void cc9_poll_child_reset(void){
+	tab_lock = 1;                                   /* inherited held; its holder is the parent */
 	if(!tab_inited) return;
 	for(int i = 0; i < PFD_MAX; i++){
 		if(tab[i].rfd >= 0 && tab[i].rfd != tab[i].fd) n9_close(tab[i].rfd);
@@ -624,6 +632,7 @@ void cc9_poll_child_reset(void){
 		tab[i].rfd = tab[i].wfd = -1;
 		tab[i].reader = 0;
 		tab[i].writer = 0;
+		if(tab[i].dead) tab[i].fd = -1;         /* closed in the parent: not ours */
 	}
 }
 
