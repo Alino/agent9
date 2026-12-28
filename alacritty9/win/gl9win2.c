@@ -44,7 +44,7 @@ enum {
 
 	MAXTABS = 32,
 	MAXADDR = 2048,
-	PAD = 5,		/* inner padding for chrome rows */
+	PAD = 6,		/* inner padding for chrome rows */
 };
 
 static int evfd;	/* our end of the event pipe */
@@ -69,7 +69,9 @@ static int addrsel;		/* whole address is selected (Super-L): next typed
 static int loading, canback, canfwd;	/* from GL9L */
 static char tabtitle[MAXTABS][256];
 static int ntabs, activetab;
-static Image *cbg, *ctab, *cact, *ctext, *cfield;	/* chrome colors */
+static Image *cbg, *ctab, *cact, *ctext, *cfield, *cdim, *cblue, *csel;	/* chrome colors */
+static Font *cf;		/* chrome font */
+static int tabw = 200;		/* width of a tab, less when there are many */
 
 static void put32(uchar *b, ulong v);
 static void drawchrome(void);
@@ -386,7 +388,114 @@ mouseproc(void*)
 
 /* ---- chrome (tabbed browser UI, ladybird9) ---- */
 
-enum { TABW = 150, BTNW = 30 };
+enum { TABMAX = 220, BTNW = 36, NBTN = 4, RAD = 9, ICON = 18 };
+enum { Iback, Ifwd, Ireload, Istop, Ihome, Iplus, Iclose, Nicon };
+
+#define HOMEPAGE "https://lite.duckduckgo.com/lite/"
+
+static Image *icon[Nicon];	/* alpha masks, ICON pixels square */
+static Image *disc;		/* alpha mask of a disc with radius RAD, for corners */
+
+/* distance from (x,y) to the line piece a-b */
+static double
+segdist(double x, double y, double ax, double ay, double bx, double by)
+{
+	double t, dx, dy;
+
+	dx = bx - ax;
+	dy = by - ay;
+	t = ((x-ax)*dx + (y-ay)*dy) / (dx*dx + dy*dy);
+	if(t < 0) t = 0;
+	if(t > 1) t = 1;
+	dx = x - (ax + t*dx);
+	dy = y - (ay + t*dy);
+	return sqrt(dx*dx + dy*dy);
+}
+
+/* Line pieces of each icon on an 18x18 grid; the reload circle is separate. */
+static double strokes[Nicon][6][4] = {
+[Iback]	{{3.5,9,14.5,9}, {3.5,9,8.5,4}, {3.5,9,8.5,14}},
+[Ifwd]	{{3.5,9,14.5,9}, {14.5,9,9.5,4}, {14.5,9,9.5,14}},
+[Ireload]	{{14.2,3,14.2,7}, {14.2,7,10.2,7}},
+[Istop]	{{4.5,4.5,13.5,13.5}, {13.5,4.5,4.5,13.5}},
+[Ihome]	{{2.5,9,9,3}, {9,3,15.5,9}, {4.7,8,4.7,14.8}, {13.3,8,13.3,14.8}, {4.7,14.8,13.3,14.8}},
+[Iplus]	{{9,4,9,14}, {4,9,14,9}},
+[Iclose]	{{5.8,5.8,12.2,12.2}, {12.2,5.8,5.8,12.2}},
+};
+
+/* An 8-bit alpha mask with smooth edges. kind Nicon is the disc. */
+static Image*
+mkmask(int kind)
+{
+	uchar buf[2*RAD*2*RAD + ICON*ICON];
+	Image *m;
+	double d, e, px, py, *q;
+	int n, x, y, i;
+
+	n = kind == Nicon ? 2*RAD : ICON;
+	for(y = 0; y < n; y++)
+	for(x = 0; x < n; x++){
+		px = x + 0.5;
+		py = y + 0.5;
+		if(kind == Nicon)
+			d = sqrt((px-RAD)*(px-RAD) + (py-RAD)*(py-RAD)) - RAD;
+		else{
+			d = 100;
+			for(i = 0; i < nelem(strokes[0]); i++){
+				q = strokes[kind][i];
+				if(q[0] == 0)
+					break;
+				e = segdist(px, py, q[0], q[1], q[2], q[3]);
+				if(e < d) d = e;
+			}
+			if(kind == Ireload && !(px > 9 && py > 5.2 && py < 9)){
+				e = sqrt((px-9)*(px-9) + (py-9)*(py-9)) - 5.6;
+				if(e < 0) e = -e;
+				if(e < d) d = e;
+			}
+			d -= 0.8;	/* half the line width */
+		}
+		d = 0.5 - d;
+		buf[y*n+x] = d <= 0 ? 0 : d >= 1 ? 255 : (int)(d*255);
+	}
+	m = allocimage(display, Rect(0, 0, n, n), GREY8, 0, DNofill);
+	if(m != nil)
+		loadimage(m, m->r, buf, n*n);
+	return m;
+}
+
+static void
+drawicon(int k, Point c, Image *col)
+{
+	Rectangle r;
+
+	if(icon[k] == nil)
+		return;
+	r = Rect(c.x-ICON/2, c.y-ICON/2, c.x-ICON/2+ICON, c.y-ICON/2+ICON);
+	draw(screen, r, col, icon[k], ZP);
+}
+
+/* A filled rectangle with round corners; the lower two only if low is set. */
+static void
+rrect(Rectangle r, Image *col, int low)
+{
+	int b;
+
+	if(disc == nil || Dx(r) < 2*RAD || Dy(r) < 2*RAD){
+		draw(screen, r, col, nil, ZP);
+		return;
+	}
+	b = low ? r.max.y-RAD : r.max.y;
+	draw(screen, Rect(r.min.x+RAD, r.min.y, r.max.x-RAD, r.max.y), col, nil, ZP);
+	draw(screen, Rect(r.min.x, r.min.y+RAD, r.min.x+RAD, b), col, nil, ZP);
+	draw(screen, Rect(r.max.x-RAD, r.min.y+RAD, r.max.x, b), col, nil, ZP);
+	draw(screen, Rect(r.min.x, r.min.y, r.min.x+RAD, r.min.y+RAD), col, disc, ZP);
+	draw(screen, Rect(r.max.x-RAD, r.min.y, r.max.x, r.min.y+RAD), col, disc, Pt(RAD, 0));
+	if(low){
+		draw(screen, Rect(r.min.x, b, r.min.x+RAD, r.max.y), col, disc, Pt(0, RAD));
+		draw(screen, Rect(r.max.x-RAD, b, r.max.x, r.max.y), col, disc, Pt(RAD, RAD));
+	}
+}
 
 static Image*
 solid(ulong rgba)
@@ -400,17 +509,54 @@ solid(ulong rgba)
 static void
 enablechrome(void)
 {
+	int i;
+	char *s;
+
 	if(haschrome)
 		return;
-	rowh = font->height + 2*PAD;
-	chromeh = 2*rowh;
-	cbg = solid(0xECECECFF);
-	ctab = solid(0xD4D4D4FF);
-	cact = solid(0xFFFFFFFF);
-	ctext = display->black;
-	cfield = solid(0xFFFFFFFF);
+	/* $chromefont: another font for the tabs and the address bar */
+	s = getenv("chromefont");
+	cf = s != nil ? openfont(display, s) : nil;
+	free(s);
+	if(cf == nil)
+		cf = font;
+	rowh = cf->height + 2*PAD;
+	if(rowh < 2*RAD + 10)
+		rowh = 2*RAD + 10;
+	chromeh = 2*rowh + 4;
+	cbg = solid(0xDDE1E8FF);	/* behind the tabs */
+	ctab = solid(0xCBD1DBFF);	/* other tabs */
+	cact = solid(0xFFFFFFFF);	/* active tab and toolbar */
+	ctext = solid(0x23272EFF);
+	cfield = solid(0xEEF1F5FF);
+	cdim = solid(0xB4BAC4FF);	/* buttons that do nothing now */
+	cblue = solid(0x2F6FDEFF);
+	csel = solid(0xBCD3FAFF);
+	disc = mkmask(Nicon);
+	for(i = 0; i < Nicon; i++)
+		icon[i] = mkmask(i);
 	haschrome = 1;
 	emit(EVRESIZE, 0, 0, Dx(screen->r), Dy(screen->r) - chromeh);
+}
+
+/* A string that ends in an ellipsis when it is wider than w. */
+static void
+fitstring(Point p, char *t, int w)
+{
+	char buf[256+8];
+	int n;
+
+	strecpy(buf, buf+sizeof buf-8, t);
+	if(stringwidth(cf, buf) > w){
+		n = strlen(buf);
+		while(n > 0 && stringnwidth(cf, buf, utfnlen(buf, n)) + stringwidth(cf, "...") > w){
+			n--;
+			while(n > 0 && (buf[n] & 0xC0) == 0x80)
+				n--;
+		}
+		strcpy(buf+n, "...");
+	}
+	string(screen, p, ctext, ZP, cf, buf);
 }
 
 /* displock held. Draw the whole strip (tab row + toolbar + address bar). */
@@ -419,73 +565,78 @@ drawchrome_locked(void)
 {
 	Point o;
 	Rectangle r;
-	int i, x0, winw, cx, ty;
-	char *lbl, *s;
+	int i, winw, cx, ty, bar;
+	char *s;
 
 	if(!haschrome || screen == nil)
 		return;
 	o = screen->r.min;
 	winw = Dx(screen->r);
+	bar = o.y + rowh;
 
-	draw(screen, Rect(o.x, o.y, o.x+winw, o.y+chromeh), cbg, nil, ZP);
+	draw(screen, Rect(o.x, o.y, o.x+winw, bar), cbg, nil, ZP);
+	draw(screen, Rect(o.x, bar, o.x+winw, o.y+chromeh), cact, nil, ZP);
 
 	/* tab row */
+	tabw = TABMAX;
+	if(ntabs > 0 && ntabs*tabw > winw - 40)
+		tabw = (winw - 40) / ntabs;
+	if(tabw < 40)
+		tabw = 40;
 	for(i = 0; i < ntabs && i < MAXTABS; i++){
-		x0 = i*TABW;
-		if(x0 >= winw)
+		if(i*tabw >= winw)
 			break;
-		r = Rect(o.x+x0, o.y, o.x+x0+TABW-2, o.y+rowh);
-		draw(screen, r, i == activetab ? cact : ctab, nil, ZP);
-		border(screen, r, 1, ctext, ZP);
-		replclipr(screen, 0, insetrect(r, PAD));
-		string(screen, Pt(r.min.x+PAD, r.min.y+PAD), ctext, ZP, font, tabtitle[i]);
-		replclipr(screen, 0, screen->r);
-		string(screen, Pt(r.max.x-11, r.min.y+PAD), ctext, ZP, font, "x");
-	}
-	/* + new-tab */
-	x0 = ntabs*TABW;
-	r = Rect(o.x+x0, o.y, o.x+x0+26, o.y+rowh);
-	draw(screen, r, ctab, nil, ZP);
-	border(screen, r, 1, ctext, ZP);
-	string(screen, Pt(r.min.x+8, r.min.y+PAD), ctext, ZP, font, "+");
-
-	/* toolbar: back / forward / reload-or-stop */
-	for(i = 0; i < 3; i++){
-		r = Rect(o.x+i*BTNW, o.y+rowh, o.x+(i+1)*BTNW-2, o.y+chromeh);
-		draw(screen, r, ctab, nil, ZP);
-		border(screen, r, 1, ctext, ZP);
-		lbl = i == 0 ? "<" : i == 1 ? ">" : loading ? "x" : "r";
-		string(screen, Pt(r.min.x+11, r.min.y+PAD), ctext, ZP, font, lbl);
-	}
-
-	/* Address field. The vertical inset is 2, NOT PAD: the row is only
-	 * font->height + 2*PAD tall, so insetting the box by PAD left it exactly
-	 * font->height, and the replclipr(insetrect(r,2)) below then clipped 4 more
-	 * pixels off the drawable area — slicing the descenders, so "y" read as "u".
-	 * At inset 2 the interior is font->height + 6, which fits a whole glyph
-	 * (plus the 2px clip margin) with room to centre it. */
-	r = Rect(o.x+3*BTNW+PAD, o.y+rowh+2, o.x+winw-PAD, o.y+chromeh-2);
-	draw(screen, r, cfield, nil, ZP);
-	border(screen, r, 1, ctext, ZP);
-	s = addrfocus ? addr : curl;
-	/* Centre the glyph box in the field interior rather than pinning it to the
-	 * top, so ascenders and descenders get equal room. */
-	ty = r.min.y + (Dy(r) - font->height) / 2;
-	replclipr(screen, 0, insetrect(r, 2));
-	if(addrfocus && addrsel && addrn > 0){
-		/* Selected: text reversed out of a filled bar, and no caret — the
-		 * whole field is the selection, so a caret would just be noise. */
-		cx = r.min.x+4 + stringwidth(font, addr);
-		draw(screen, Rect(r.min.x+4, r.min.y+2, cx, r.max.y-2), ctext, nil, ZP);
-		string(screen, Pt(r.min.x+4, ty), cfield, ZP, font, addr);
-	}else{
-		string(screen, Pt(r.min.x+4, ty), ctext, ZP, font, s);
-		if(addrfocus){
-			cx = r.min.x+4 + stringnwidth(font, addr, addrcur);
-			draw(screen, Rect(cx, r.min.y+2, cx+1, r.max.y-2), ctext, nil, ZP);
+		r = Rect(o.x+i*tabw+3, o.y+4, o.x+(i+1)*tabw-1, bar);
+		if(i == activetab)
+			rrect(r, cact, 0);
+		else{
+			r.max.y -= 3;
+			rrect(r, ctab, 1);
 		}
+		ty = r.min.y + (Dy(r) - cf->height) / 2;
+		if(tabw > 70)
+			fitstring(Pt(r.min.x+10, ty), tabtitle[i], tabw - 10 - 28);
+		drawicon(Iclose, Pt(r.max.x-14, r.min.y+Dy(r)/2), ctext);
+	}
+	drawicon(Iplus, Pt(o.x+ntabs*tabw+18, o.y+rowh/2+2), ctext);
+
+	/* toolbar: back / forward / reload-or-stop / home */
+	ty = (bar + o.y+chromeh) / 2;
+	drawicon(Iback, Pt(o.x+BTNW/2+2, ty), canback ? ctext : cdim);
+	drawicon(Ifwd, Pt(o.x+BTNW+BTNW/2+2, ty), canfwd ? ctext : cdim);
+	drawicon(loading ? Istop : Ireload, Pt(o.x+2*BTNW+BTNW/2+2, ty), ctext);
+	drawicon(Ihome, Pt(o.x+3*BTNW+BTNW/2+2, ty), ctext);
+
+	/* address field: a blue ring when it has the keyboard */
+	r = Rect(o.x+NBTN*BTNW+PAD, bar+4, o.x+winw-PAD-4, o.y+chromeh-5);
+	if(addrfocus){
+		rrect(insetrect(r, -2), cblue, 1);
+		rrect(r, cact, 1);
+	}else
+		rrect(r, cfield, 1);
+	s = addrfocus ? addr : curl;
+	ty = r.min.y + (Dy(r) - cf->height) / 2;
+	r.min.x += 12;
+	r.max.x -= 12;
+	replclipr(screen, 0, r);
+	cx = 0;		/* keep the caret in sight in a long address */
+	if(addrfocus && !addrsel){
+		cx = stringnwidth(cf, addr, utfnlen(addr, addrcur)) + 4 - Dx(r);
+		if(cx < 0)
+			cx = 0;
+	}
+	if(addrfocus && addrsel && addrn > 0)
+		draw(screen, Rect(r.min.x-2, ty, r.min.x+2+stringwidth(cf, addr), ty+cf->height), csel, nil, ZP);
+	string(screen, Pt(r.min.x-cx, ty), ctext, ZP, cf, s);
+	if(addrfocus && !addrsel){
+		cx = r.min.x - cx + stringnwidth(cf, addr, utfnlen(addr, addrcur));
+		draw(screen, Rect(cx, ty, cx+2, ty+cf->height), cblue, nil, ZP);
 	}
 	replclipr(screen, 0, screen->r);
+
+	/* line below; blue while a page loads */
+	draw(screen, Rect(o.x, o.y+chromeh-(loading ? 2 : 1), o.x+winw, o.y+chromeh),
+		loading ? cblue : cbg, nil, ZP);
 	flushimage(display, 1);
 }
 
@@ -515,19 +666,20 @@ focusaddr_locked(int sel)
 static void
 chromemouse(int x, int y)
 {
-	int sub, i, focus;
+	int sub, i, focus, home;
 	ulong idx;
 
+	home = 0;
 	sub = 0;
 	idx = 0;
 	focus = 0;
 	qlock(&displock);
 	if(y < rowh){
-		i = x / TABW;
+		i = x / tabw;
 		if(i >= 0 && i < ntabs){
-			if(x >= (i+1)*TABW - 16){ sub = CMDCLOSE; idx = i; }
+			if(x >= (i+1)*tabw - 26){ sub = CMDCLOSE; idx = i; }
 			else { sub = CMDSWITCH; idx = i; }
-		}else if(x >= ntabs*TABW && x < ntabs*TABW + 26){
+		}else if(x >= ntabs*tabw && x < ntabs*tabw + 36){
 			sub = CMDNEWTAB;
 		}
 		addrfocus = 0;
@@ -535,7 +687,10 @@ chromemouse(int x, int y)
 		if(x < BTNW) sub = CMDBACK;
 		else if(x < 2*BTNW) sub = CMDFWD;
 		else if(x < 3*BTNW) sub = loading ? CMDSTOP : CMDRELOAD;
+		else if(x < NBTN*BTNW) home = 1;
 		else focus = 1;
+		if(!focus)
+			addrfocus = 0;
 	}
 	if(focus)
 		focusaddr_locked(0);	/* click: caret only, keep what's there */
@@ -543,6 +698,8 @@ chromemouse(int x, int y)
 	qunlock(&displock);
 	if(sub)
 		emitcmd(sub, idx, nil);
+	if(home)
+		emitcmd(CMDNAV, 0, HOMEPAGE);
 }
 
 /* A key while the address bar has focus; returns 1 if consumed. */
