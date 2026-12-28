@@ -203,7 +203,8 @@ static socklen_t str_to_addr(const char *s, void *out) {
 int socket(int af, int type, int proto) {
 	(void)proto;
 	if (af != AF_INET && af != AF_INET6) { errno = EAFNOSUPPORT; return -1; }
-	type &= 0xf;   /* strip SOCK_NONBLOCK/SOCK_CLOEXEC */
+	int want = type & (SOCK_NONBLOCK | SOCK_CLOEXEC);
+	type &= 0xf;
 	if (type != SOCK_STREAM && type != SOCK_DGRAM) { errno = EPROTONOSUPPORT; return -1; }
 	char path[32];
 	snprintf(path, sizeof path, "/net/%s/clone", type == SOCK_DGRAM ? "udp" : "tcp");
@@ -215,7 +216,30 @@ int socket(int af, int type, int proto) {
 	if (!e) { n9_close((int)fd); errno = EMFILE; return -1; }
 	e->conn = conn;
 	e->type = type;
+	/* The flags must reach the poll layer's fd table, not just be accepted: curl
+	 * passes SOCK_NONBLOCK here and then never calls fcntl, so dropping it left
+	 * every curl socket blocking, and one quiet server froze the event loop. */
+	if (want) {
+		extern int fcntl(int, int, ...);
+		extern int close(int);
+		if (((want & SOCK_NONBLOCK) && fcntl((int)fd, 4 /*F_SETFL*/, 0x1000 /*O_NONBLOCK*/) < 0)
+		 || ((want & SOCK_CLOEXEC) && fcntl((int)fd, 2 /*F_SETFD*/, 1 /*FD_CLOEXEC*/) < 0)) {
+			close((int)fd);
+			errno = EMFILE;
+			return -1;
+		}
+	}
 	return (int)fd;
+}
+
+/* Datagram socket? The poll layer's write ring is a byte stream and would merge
+ * two datagrams into one packet, so writes to these go straight to /net. */
+int cc9_net_is_dgram(int fd) {
+	n9_semacquire(&ns_lock, 1);
+	ns_ent *e = ns_find(fd);
+	int r = e && e->type == SOCK_DGRAM;
+	n9_semrelease(&ns_lock, 1);
+	return r;
 }
 
 /* swap the caller-visible fd over to the conn's data file, park ctl aside */
@@ -417,6 +441,9 @@ int shutdown(int fd, int how) {
 	 *  - SHUT_WR / SHUT_RDWR: hangup. Lossy for SHUT_WR (it also stops reads), but
 	 *    it's the only way to signal EOF to the peer on /net. */
 	if (how == SHUT_RD) return 0;
+	/* bytes a non-blocking write() accepted may still sit in the write ring */
+	extern void cc9_poll_flush_fd(int, long);
+	cc9_poll_flush_fd(fd, 1000);
 	if (e->ctl >= 0) n9_pwrite(e->ctl, "hangup", 6, -1);
 	return 0;
 }

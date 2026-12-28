@@ -128,6 +128,8 @@ typedef struct {
 	unsigned bufsz;         /* current read-ring size; grows toward pfd_max */
 	/* write side (O_NONBLOCK fds only) */
 	int writer;             /* writer thread started */
+	int wfd;                /* private dup(2) the writer pwrites (-1 = none); like rfd,
+	                         * so a drain after close() cannot hit a reused fd number */
 	int werr;               /* a drain pwrite failed; fd is done for */
 	int wlock;              /* binary sem, 1 = unlocked */
 	int wdata;              /* writer waits here when the ring is empty */
@@ -194,7 +196,7 @@ void cc9_trace(const char *op, int fd, long n){
 static void tab_init(void){
 	/* runs under tab_lock */
 	if(tab_inited) return;
-	for(int i = 0; i < PFD_MAX; i++) tab[i].fd = -1;
+	for(int i = 0; i < PFD_MAX; i++) tab[i].fd = tab[i].rfd = tab[i].wfd = -1;
 	tab_inited = 1;
 }
 
@@ -330,7 +332,7 @@ static void *writer_main(void *arg){
 		unsigned chunk = wring_avail(p);
 		unsigned cont = PFD_WBUF - (tail % PFD_WBUF);   /* contiguous run */
 		if(chunk > cont) chunk = cont;
-		long r = n9_pwrite(p->fd, p->wbuf + (tail % PFD_WBUF), (long)chunk, -1);
+		long r = n9_pwrite(p->wfd, p->wbuf + (tail % PFD_WBUF), (long)chunk, -1);
 		trace("wrthr", p->fd, r);
 		if(r < 0 && was_interrupted() && !p->dead)
 			continue;
@@ -344,7 +346,9 @@ static void *writer_main(void *arg){
 		n9_semrelease(&p->wdrain, 1);     /* wake a close-flush waiter */
 		if(r <= 0) break;
 	}
+	if(p->wfd >= 0 && p->wfd != p->fd) n9_close(p->wfd);
 	n9_semacquire(&tab_lock, 1);
+	p->wfd = -1;
 	p->writer = 0;
 	if(p->dead && !p->reader) p->fd = -1;
 	n9_semrelease(&tab_lock, 1);
@@ -372,7 +376,7 @@ static cc9_pfd *ensure(int fd, int start_reader){
 			p->fd = fd; p->flags = 0; p->reader = 0; p->rfd = -1; p->dead = 0;
 			p->eof = p->err = 0; p->lock = 1; p->space = 0; p->data = 0;
 			p->head = p->tail = 0;
-			p->writer = 0; p->werr = 0; p->wlock = 1; p->wdata = 0;
+			p->writer = 0; p->wfd = -1; p->werr = 0; p->wlock = 1; p->wdata = 0;
 			p->wdrain = 0; p->whead = p->wtail = 0;
 		}
 	}
@@ -481,7 +485,19 @@ long cc9_poll_read(int fd, void *buf, long n){
 /* Is write() for this fd routed through the write ring? */
 int cc9_poll_wowned(int fd){
 	cc9_pfd *p = lookup(fd);
-	return p && (p->flags & O_NONBLOCK);
+	extern int cc9_net_is_dgram(int);
+	return p && (p->flags & O_NONBLOCK) && !cc9_net_is_dgram(fd);
+}
+
+/* Wait at most ms for fd's write ring to drain. */
+void cc9_poll_flush_fd(int fd, long ms){
+	while(ms > 0){
+		cc9_pfd *p = lookup(fd);
+		if(!p || !p->writer || p->werr || wring_avail(p) == 0) return;
+		n9_semrelease(&p->wdata, 1);
+		n9_tsemacquire(&p->wdrain, 50);
+		ms -= 50;
+	}
 }
 
 long cc9_poll_write(int fd, const void *buf, long n){
@@ -511,10 +527,15 @@ long cc9_poll_write(int fd, const void *buf, long n){
 	if(!p->writer){
 		n9_semacquire(&tab_lock, 1);
 		if(!p->writer){
+			p->wfd = (int)n9_dup(fd, -1);
+			if(p->wfd < 0) p->wfd = fd;     /* dup exhausted: the app fd, as before */
 			pthread_t t;
 			if(pthread_create(&t, 0, writer_main, p) == 0){
 				pthread_detach(t);
 				p->writer = 1;
+			} else {
+				if(p->wfd != fd) n9_close(p->wfd);
+				p->wfd = -1;
 			}
 		}
 		n9_semrelease(&tab_lock, 1);
@@ -525,16 +546,11 @@ long cc9_poll_write(int fd, const void *buf, long n){
 }
 
 void cc9_poll_onclose(int fd){
-	/* flush: close() must not drop ring bytes the caller was told were
-	 * written. Kick the writer and wait per drain pass. Ceiling: a peer that
-	 * never reads keeps us here until it dies (its death fails the pwrite ->
-	 * werr -> we stop waiting) — the same place a blocking write would sit. */
-	for(;;){
-		cc9_pfd *p = lookup(fd);
-		if(!p || !p->writer || p->werr || wring_avail(p) == 0) break;
-		n9_semrelease(&p->wdata, 1);
-		n9_tsemacquire(&p->wdrain, 100);
-	}
+	/* close() must not drop ring bytes the caller was told were written, and must
+	 * not wait for the peer to read them either: that peer may be a page that hung
+	 * or a server that stopped reading, and the caller is usually an event loop.
+	 * The writer holds its own dup (wfd), so it finishes the drain in the
+	 * background and the peer sees EOF after the last byte. */
 	n9_semacquire(&tab_lock, 1);
 	if(tab_inited)
 		for(int i = 0; i < PFD_MAX; i++)
@@ -559,7 +575,8 @@ void cc9_poll_forget(int fd){
 			/* the private reader dup is internal; drop it so it can't ride the
 			 * exec into the child as a stray open fd */
 			if(tab[i].rfd >= 0 && tab[i].rfd != tab[i].fd) n9_close(tab[i].rfd);
-			tab[i].rfd = -1;
+			if(tab[i].wfd >= 0 && tab[i].wfd != tab[i].fd) n9_close(tab[i].wfd);
+			tab[i].rfd = tab[i].wfd = -1;
 			tab[i].fd = -1;
 		}
 }
@@ -603,7 +620,8 @@ void cc9_poll_child_reset(void){
 	if(!tab_inited) return;
 	for(int i = 0; i < PFD_MAX; i++){
 		if(tab[i].rfd >= 0 && tab[i].rfd != tab[i].fd) n9_close(tab[i].rfd);
-		tab[i].rfd = -1;
+		if(tab[i].wfd >= 0 && tab[i].wfd != tab[i].fd) n9_close(tab[i].wfd);
+		tab[i].rfd = tab[i].wfd = -1;
 		tab[i].reader = 0;
 		tab[i].writer = 0;
 	}
