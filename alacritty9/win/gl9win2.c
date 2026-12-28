@@ -314,6 +314,36 @@ kbdproc(void*)
 	threadexitsall(nil);
 }
 
+/* ---- the page ---- */
+
+static Image *page;	/* the app's picture, as far as it has come in; under displock */
+
+/* displock held. The page's picture in the window, and the color of its last
+ * pixel where the picture does not reach. After a resize this is the old
+ * picture: without it the window stays blank until the app has drawn the new
+ * size. The chrome strip is not touched. */
+static void
+drawpage_locked(void)
+{
+	Rectangle r;
+	Image *fill;
+
+	if(page == nil)
+		return;
+	r = screen->r;
+	r.min.y += chromeh;
+	if(Dx(page->r) < Dx(r) || Dy(page->r) < Dy(r)){
+		fill = allocimage(display, Rect(0, 0, 1, 1), screen->chan, 1, DBlack);
+		if(fill != nil)
+			draw(fill, fill->r, page, nil, subpt(page->r.max, Pt(1, 1)));
+		draw(screen, Rect(r.min.x+Dx(page->r), r.min.y, r.max.x, r.max.y), fill, nil, ZP);
+		draw(screen, Rect(r.min.x, r.min.y+Dy(page->r), r.max.x, r.max.y), fill, nil, ZP);
+		freeimage(fill);
+	}
+	if(rectclip(&r, rectaddpt(page->r, r.min)))
+		draw(screen, r, page, nil, ZP);
+}
+
 /* ---- mouse ---- */
 
 static void
@@ -328,8 +358,10 @@ sendresize(void)
 	}
 	w = Dx(screen->r);
 	h = Dy(screen->r);
+	drawpage_locked();
 	if(haschrome)
 		drawchrome_locked();	/* new window backing store — repaint the strip */
+	flushimage(display, 1);
 	qunlock(&displock);
 	/* report the PAGE height (below the chrome strip) so the app lays out right */
 	emit(EVRESIZE, 0, 0, w, h - chromeh);
@@ -1127,7 +1159,6 @@ threadmain(int argc, char **argv)
 	int pev[2], pfr[2];
 	ulong w, h, imchan;
 	long n;
-	Image *im;
 	Point o;
 	Frame *f, *fnext;
 	Rectangle r;
@@ -1173,7 +1204,7 @@ threadmain(int argc, char **argv)
 	proccreate(mouseproc, nil, 32*1024);
 	proccreate(framereader, nil, 32*1024);
 
-	im = nil;
+	page = nil;
 	imchan = 0;
 	lastns = 0;
 	for(;;){
@@ -1210,12 +1241,12 @@ threadmain(int argc, char **argv)
 				y0 = f->y;
 				y1 = f->h;
 				dy = f->w;
-				if(im != nil){
-					if(y1 > Dy(im->r))
-						y1 = Dy(im->r);
+				if(page != nil){
+					if(y1 > Dy(page->r))
+						y1 = Dy(page->r);
 					if(y0 >= 0 && dy > 0 && y0 + dy < y1){
-						r = Rect(0, y0, Dx(im->r), y1 - dy);
-						draw(im, r, im, nil, Pt(0, y0 + dy));
+						r = Rect(0, y0, Dx(page->r), y1 - dy);
+						draw(page, r, page, nil, Pt(0, y0 + dy));
 						draw(screen, rectaddpt(r, o), screen, nil,
 							addpt(Pt(0, y0 + dy), o));
 					}
@@ -1232,36 +1263,32 @@ threadmain(int argc, char **argv)
 				 * conversion to the screen for free — no per-frame repack. */
 				ulong wantchan = f->bgra ? ARGB32 : ABGR32;
 				/* reuse the draw image across same-size, same-format frames */
-				if(im == nil || Dx(im->r) != (int)w || Dy(im->r) != (int)h || imchan != wantchan){
-					if(im != nil)
-						freeimage(im);
-					im = allocimage(display, Rect(0, 0, w, h), wantchan, 0, DNofill);
-					if(im == nil){
+				if(page == nil || Dx(page->r) != (int)w || Dy(page->r) != (int)h || imchan != wantchan){
+					if(page != nil)
+						freeimage(page);
+					page = allocimage(display, Rect(0, 0, w, h), wantchan, 0, DNofill);
+					if(page == nil){
 						qunlock(&displock);
 						threadexitsall("allocimage");
 					}
 					imchan = wantchan;
 				}
 				t0 = kbddebug ? nsec() : 0;
-				loadimage(im, im->r, f->pix, n);
+				loadimage(page, page->r, f->pix, n);
 				t1 = kbddebug ? nsec() : 0;
-				/* letterbox undersized frames — but only the PAGE region, so the
-				 * chrome strip (drawn above o.y) is never erased. */
-				if((int)w < Dx(screen->r) || (int)h < Dy(screen->r) - chromeh)
-					draw(screen, Rect(screen->r.min.x, o.y, screen->r.max.x, screen->r.max.y), display->black, nil, ZP);
-				draw(screen, rectaddpt(im->r, o), im, nil, ZP);
+				drawpage_locked();
 				t2 = kbddebug ? nsec() : 0;
 				if(kbddebug)
 					fprint(2, "gl9win2 full: load=%lldms draw=%lldms\n",
 						(t1-t0)/1000000, (t2-t1)/1000000);
-			}else if(im != nil
-			     && (int)(f->x + w) <= Dx(im->r) && (int)(f->y + h) <= Dy(im->r)){
+			}else if(page != nil
+			     && (int)(f->x + w) <= Dx(page->r) && (int)(f->y + h) <= Dy(page->r)){
 				/* delta against the current image; a stale rect
 				 * (pre-resize) is dropped — the app follows any
 				 * resize with a fully-damaged frame */
 				r = Rect(f->x, f->y, f->x + w, f->y + h);
-				loadimage(im, r, f->pix, n);
-				draw(screen, rectaddpt(r, o), im, nil, r.min);
+				loadimage(page, r, f->pix, n);
+				draw(screen, rectaddpt(r, o), page, nil, r.min);
 			}
 			free(f->pix);
 			free(f);
