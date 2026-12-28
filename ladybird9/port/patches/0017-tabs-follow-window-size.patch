@@ -1,0 +1,88 @@
+diff --git a/UI/Plan9/Plan9BrowserWindow.cpp b/UI/Plan9/Plan9BrowserWindow.cpp
+index 9c94545327..2604b39009 100644
+--- a/UI/Plan9/Plan9BrowserWindow.cpp
++++ b/UI/Plan9/Plan9BrowserWindow.cpp
+@@ -65,7 +65,7 @@ void Plan9BrowserWindow::switch_tab(size_t index)
+         return;
+     m_tabs[m_active]->set_active(false);
+     m_active = index;
+-    m_tabs[m_active]->set_active(true); // re-presents the cached frame + chrome state
++    show_active_tab();
+     emit_tab_list();
+ }
+ 
+@@ -90,7 +90,7 @@ void Plan9BrowserWindow::close_tab(size_t index)
+ 
+     if (closing_active) {
+         // The new active tab must take over the surface.
+-        m_tabs[m_active]->set_active(true);
++        show_active_tab();
+     }
+     emit_tab_list();
+ }
+@@ -112,9 +112,20 @@ void Plan9BrowserWindow::handle_command(u8 subcommand, u32 tab_index, StringView
+ 
+ void Plan9BrowserWindow::feed_event(u8 type, u8 state, u16 modifiers, u32 a, u32 b)
+ {
++    if (type == 5) // resize: tabs opened or shown later need the size too
++        m_window_size = { static_cast<int>(a), static_cast<int>(b) };
+     active_view().feed_event(type, state, modifiers, a, b);
+ }
+ 
++void Plan9BrowserWindow::show_active_tab()
++{
++    // A tab in the background does not hear about resizes; tell it now.
++    auto& view = *m_tabs[m_active];
++    if (view.viewport_size() != m_window_size)
++        view.feed_event(5, 0, 0, static_cast<u32>(m_window_size.width().value()), static_cast<u32>(m_window_size.height().value()));
++    view.set_active(true); // re-presents the cached frame + chrome state
++}
++
+ void Plan9BrowserWindow::emit_tab_list()
+ {
+     // GL9K: magic + u32be count + u32be active + per tab (u32be len + UTF-8 title).
+diff --git a/UI/Plan9/Plan9BrowserWindow.h b/UI/Plan9/Plan9BrowserWindow.h
+index 67d360f7ae..feb08bd8d8 100644
+--- a/UI/Plan9/Plan9BrowserWindow.h
++++ b/UI/Plan9/Plan9BrowserWindow.h
+@@ -44,6 +44,7 @@ private:
+     void close_tab(size_t index);
+     void wire_view(Plan9WebView&);
+     void emit_tab_list();
++    void show_active_tab();
+ 
+     Core::AnonymousBuffer m_theme;
+     Web::DevicePixelSize m_window_size;
+diff --git a/UI/Plan9/Plan9WebView.cpp b/UI/Plan9/Plan9WebView.cpp
+index b97c0e66c1..64c39e9d08 100644
+--- a/UI/Plan9/Plan9WebView.cpp
++++ b/UI/Plan9/Plan9WebView.cpp
+@@ -11,6 +11,7 @@
+ #include <LibGfx/Bitmap.h>
+ #include <LibGfx/SharedImageBuffer.h>
+ #include <LibWeb/HTML/VisibilityState.h>
++#include <LibWebView/Application.h>
+ #include <LibWebView/Menu.h>
+ #include <LibWebView/URL.h>
+ 
+@@ -323,7 +324,7 @@ void Plan9WebView::feed_event(u8 type, u8 state, u16 modifiers, u32 a, u32 b)
+ 
+ void Plan9WebView::navigate(StringView text)
+ {
+-    if (auto url = WebView::sanitize_url(text); url.has_value())
++    if (auto url = WebView::sanitize_url(text, WebView::Application::settings().search_engine()); url.has_value())
+         load(url.release_value());
+     else
+         load_navigation_error_page(text);
+diff --git a/UI/Plan9/Plan9WebView.h b/UI/Plan9/Plan9WebView.h
+index 82d4a03a0b..23a5b1961f 100644
+--- a/UI/Plan9/Plan9WebView.h
++++ b/UI/Plan9/Plan9WebView.h
+@@ -19,6 +19,7 @@ namespace Ladybird {
+ // (decoded per alacritty9/PROTOCOL.md).
+ class Plan9WebView final : public WebView::HeadlessWebView {
+ public:
++    using WebView::HeadlessWebView::viewport_size;
+     static NonnullOwnPtr<Plan9WebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size, int frame_fd);
+ 
+     // Push the current front bitmap to the presenter as a GL9B full frame.

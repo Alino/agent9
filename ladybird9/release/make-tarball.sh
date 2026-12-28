@@ -115,6 +115,12 @@ if(~ $#CC9_POLL_RING 0) CC9_POLL_RING=8388608
 # multi-process story on 9front is proven safe -- the caches do not need it.
 prof=$home/lib/ladybird-profile
 mkdir -p $prof >[2]/dev/null
+# words typed in the address bar are searched for
+if(! test -f $prof/config/Settings.json){
+	mkdir -p $prof/config
+	echo '{"searchEngine":{"name":"DuckDuckGo"}}' >$prof/config/Settings.json
+}
+if(~ $#* 0) *=https://lite.duckduckgo.com/lite/    # start page
 exec /usr/glenda/ladybird9/bin/gl9win2 /usr/glenda/ladybird9/bin/ladybird '--profile-path' $prof '--disable-sql-database' '--certificate' /usr/glenda/ladybird9/share/ca.pem $* >[2]$log
 EOF
 chmod +x "$STAGE/rc/bin/ladybird"
