@@ -88,6 +88,11 @@ cat > "$STAGE/rc/bin/ladybird" <<'EOF'
 # This does NOT cover kernel notes ("<prog> <pid>: suicide: ..."), which the
 # kernel writes to the console directly rather than through fd 2; those appear
 # only when a helper actually faults.
+# e: what is set below stays out of the shell this was started from.
+# n: a process group of its own, so that this script outlives a deleted window
+#    and can clear away the helpers (see the end).
+rfork en
+fn sighup {}    # rio sends this when the window is deleted
 log=/tmp/ladybird.log
 ICU_DATA=/usr/glenda/ladybird9/share/icu
 # Per-process resource caps (cc9 reads these at startup; inherited by every
@@ -111,11 +116,35 @@ if(~ $#CC9_NPROC_LIMIT 0) CC9_NPROC_LIMIT=400
 # fds that actually carry bulk data.
 if(~ $#CC9_POLL_RING 0) CC9_POLL_RING=8388608
 # Persistent profile: the HTTP disk cache and the JS bytecode cache live there,
-# so revisits stop refetching. SQL (history/cookies) stays off until its
-# multi-process story on 9front is proven safe -- the caches do not need it.
+# so revisits stop refetching. Cookies, logins and history live there too.
 prof=$home/lib/ladybird-profile
 mkdir -p $prof >[2]/dev/null
-exec /usr/glenda/ladybird9/bin/gl9win2 /usr/glenda/ladybird9/bin/ladybird '--profile-path' $prof '--disable-sql-database' '--certificate' /usr/glenda/ladybird9/share/ca.pem $* >[2]$log
+# One shared-memory segment for all of the browser's processes. A Plan 9 process
+# has room for five; with one per peer the browser goes blank after a few sites.
+# The name ends in this script's pid. A name keeps its memory, so first remove
+# those of browsers that are gone (window deleted, killed).
+for(s in '#g'/shma.*)
+	if(! test -d /proc/`{echo $s | sed 's/.*shma\.//'})
+		rm -f $s >[2]/dev/null
+# SQLite runs without file locks here: only one browser at a time may use the
+# profile's database. A second one runs without saved cookies and history.
+nosql=()
+for(i in 1 2 3 4 5) if(test -d '#g'/shma.*) sleep 1    # one that is just closing
+for(s in '#g'/shma.*)
+	if(test -d $s) nosql='--disable-sql-database'
+CC9_SHM_ARENA=shma.$pid
+/usr/glenda/ladybird9/bin/gl9win2 /usr/glenda/ladybird9/bin/ladybird '--profile-path' $prof $nosql '--certificate' /usr/glenda/ladybird9/share/ca.pem $* >[2]$log
+# The helpers hold each other's pipes open and do not always notice that the
+# browser is gone. Stop what is left of this group, but not this script.
+sleep 1
+group=`{cat /proc/$pid/noteid}
+for(f in `{grep -l '^ *'$group'$' /proc/*/noteid >[2]/dev/null}){
+	p=`{echo $f | sed 's/^.proc.//; s/.noteid$//'}
+	if(! ~ $p $pid) echo kill >/proc/$p/ctl >[2]/dev/null
+}
+sleep 1
+rm -f '#g/'$CC9_SHM_ARENA >[2]/dev/null
+exit
 EOF
 chmod +x "$STAGE/rc/bin/ladybird"
 

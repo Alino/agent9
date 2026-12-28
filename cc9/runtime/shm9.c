@@ -46,6 +46,7 @@ extern long n9_pwrite(int, const void *, long, long long);
 extern long n9_fd2path(int, char *, int);
 extern void *n9_segattach(unsigned long attr, const char *cls, void *va, unsigned long len);
 extern long n9_segdetach(void *);
+extern long n9_segfree(void *, unsigned long);
 extern void n9_semacquire(int *, int);
 extern void n9_semrelease(int *, int);
 extern int cc9_errno_from_errstr(void);
@@ -77,6 +78,7 @@ enum {
 #define SHM9_BASE   0x0000300000000000ul
 #define SHM9_SLAB   (1ul << 30)
 #define SHM9_PAGE   4096ul
+#define SHM9_POOL   (256ul << 20)    /* 256 MiB per pool; demand-paged, so cheap */
 
 static int shm_lock = 1;        /* binary sem guarding all statics below */
 static unsigned long slab_next; /* next VA within our slab (0 = uninitialized) */
@@ -184,18 +186,73 @@ static int bufs_live;   /* fast-path: skip the O(N) scan in close() when 0 */
 #define SHM9_HDR (SHM9_POOL / SHM9_PAGE * sizeof(unsigned))   /* 256 KiB of a 256 MiB pool */
 #define SLOT_INFLIGHT 0x80000000u
 
+/* ---- arena: ONE segment for a whole family of processes ----
+ *
+ * A pool per process still costs a RECEIVER one segattach per peer, and 9front's
+ * NSEG is 10: with stack, text, data, bss and the unusable ESEG gone, five shared
+ * segments fit. A browser passes that within a handful of page processes (its UI
+ * process and ImageDecoder attach every WebContent's pool, and keep it), after
+ * which every import fails and IPC drops the peer: a blank page.
+ *
+ * With $CC9_SHM_ARENA=<name> in the environment all processes that share the name
+ * carve their pools as 256 MiB chunks out of one demand-paged segment, so any
+ * number of peers costs one attach. Offsets on the wire are offsets in the arena.
+ * Without the variable nothing changes.
+ *
+ * Chunk 0 is the directory (who owns which chunk). Every other chunk starts with
+ * its slot refcounts, as a pool does; the first chunk of a process also holds its
+ * LEDGER: how many references this process has on each page of the arena. When a
+ * process dies without closing (page processes are killed), the next one to claim
+ * a chunk takes the ledger's references back and frees the dead chunks' memory
+ * with segfree, so neither memory nor slots leak with every navigation. */
+#define ARENA_VA     0x0000200000000000ul
+#define ARENA_CHUNKS 64ul
+#define ARENA_SIZE   (ARENA_CHUNKS * SHM9_POOL)
+#define ARENA_LEDGER (ARENA_SIZE / SHM9_PAGE * sizeof(unsigned short))   /* 8 MiB, touched sparsely */
+typedef struct { int owner; int reaped; int ledger; int pad; long dead_since; } arena_ent;
+typedef struct { int lock; int pad[15]; arena_ent e[ARENA_CHUNKS]; } arena_dir;
+int cc9_shm_dead_grace = 10;             /* seconds a dead owner's chunk waits for messages in flight */
+static int arena_state;                  /* 0 = not looked, 1 = in use, -1 = off */
+static char arena_name[CC9_SHM_NAMELEN];
+static unsigned long arena_base;         /* 0 until attached */
+static unsigned long arena_first;        /* our first chunk's offset (it holds the ledger) */
+static unsigned short *my_ledger;
+static int proc_pid;                     /* the MAIN proc: threads are procs too, and may end earlier */
+__attribute__((constructor)) static void shm_proc_pid(void) { proc_pid = getpid(); }
+
+static int arena_on(void) {
+	if (!arena_state) {
+		char *e = getenv("CC9_SHM_ARENA");
+		if (e && e[0] && strlen(e) < CC9_SHM_NAMELEN && !strchr(e, '/')) {
+			strcpy(arena_name, e);
+			arena_state = 1;
+		} else
+			arena_state = -1;
+	}
+	return arena_state == 1;
+}
+
+/* Refcount word of the slot at off: indexed within the chunk (pool) it lies in. */
 static unsigned *slot_refs(unsigned long base, unsigned long off) {
 	if (!base) return 0;
-	return (unsigned *)(base + (off / SHM9_PAGE) * sizeof(unsigned));
+	return (unsigned *)(base + off / SHM9_POOL * SHM9_POOL + (off % SHM9_POOL / SHM9_PAGE) * sizeof(unsigned));
+}
+static unsigned short *ledger_at(unsigned long base, unsigned long off) {
+	return base && base == arena_base && my_ledger ? my_ledger + off / SHM9_PAGE : 0;
 }
 static void slot_ref(unsigned long base, unsigned long off) {
 	unsigned *p = slot_refs(base, off);
-	if (p) __atomic_fetch_add(p, 1u, __ATOMIC_SEQ_CST);
+	if (!p) return;
+	__atomic_fetch_add(p, 1u, __ATOMIC_SEQ_CST);
+	unsigned short *l = ledger_at(base, off);
+	if (l) __atomic_fetch_add(l, 1, __ATOMIC_SEQ_CST);
 }
 static void slot_unref(unsigned long base, unsigned long off) {
 	unsigned *p = slot_refs(base, off);
-	if (p && (__atomic_load_n(p, __ATOMIC_SEQ_CST) & ~SLOT_INFLIGHT) > 0)
-		__atomic_fetch_sub(p, 1u, __ATOMIC_SEQ_CST);
+	if (!p || !(__atomic_load_n(p, __ATOMIC_SEQ_CST) & ~SLOT_INFLIGHT)) return;
+	unsigned short *l = ledger_at(base, off);
+	if (l && __atomic_load_n(l, __ATOMIC_SEQ_CST)) __atomic_fetch_sub(l, 1, __ATOMIC_SEQ_CST);
+	__atomic_fetch_sub(p, 1u, __ATOMIC_SEQ_CST);
 }
 static void slot_mark_inflight(unsigned long base, unsigned long off) {
 	unsigned *p = slot_refs(base, off);
@@ -225,7 +282,7 @@ static unsigned long pool_pin_locked(const char *name);
  * An entry here is a CANDIDATE, not a free slot: it is only handed out once its
  * cross-process refcount above reads zero. */
 #define SHM_FREEMAX 512
-typedef struct { unsigned long off, len; } shm_free;
+typedef struct { unsigned long off, len; long t; int given; } shm_free;  /* t: when freed; given: its pages were released */
 static shm_free freelist[SHM_FREEMAX];
 static int free_n;
 static int pool_gen;   /* bumped on every new-pool mint; each buffer carries its mint gen so a
@@ -283,6 +340,8 @@ void cc9_shm_forget_fd(int fd) {
 			if (bufs[i].gen == pool_gen && bufs[i].len && free_n < SHM_FREEMAX) {
 				freelist[free_n].off = bufs[i].off;
 				freelist[free_n].len = bufs[i].len;
+				freelist[free_n].t = time(0);
+				freelist[free_n].given = 0;
 				free_n++;
 			}
 			bufs[i].fd = 0; bufs_live--; break;
@@ -290,9 +349,9 @@ void cc9_shm_forget_fd(int fd) {
 	n9_semrelease(&shm_lock, 1);
 }
 
-#define SHM9_POOL (256ul << 20)     /* 256 MiB per pool; demand-paged, so cheap */
 static char pool_name[CC9_SHM_NAMELEN];  /* "" until the current pool is created */
 static unsigned long pool_off;           /* bump cursor within the current pool */
+static unsigned long pool_end = SHM9_POOL;  /* where the current pool (arena: chunk) ends */
 static unsigned long pool_base;          /* VA our own pool is attached at (slot refcounts live there) */
 static int pool_fd = -1;                 /* held open process-lifetime: keeps the #g dir + memory alive */
 static int pool_pid;                     /* pid that owns pool_*: detects a fork WITHOUT exec */
@@ -401,6 +460,109 @@ fail_rm:
  * that rare case — a bare fork that then allocates shm.) */
 static int reaped_dead_pools;   /* one crash-cleanup pass per process */
 
+static int pid_alive(long pid);
+
+/* Take back every reference the dead owner of the chunk at `start` still held. */
+static void arena_reap_ledger(arena_dir *d, unsigned long start) {
+	unsigned short *l = (unsigned short *)(arena_base + start + SHM9_HDR);
+	const unsigned long per = SHM9_POOL / SHM9_PAGE;
+	for (unsigned long c = 1; c < ARENA_CHUNKS; c++) {
+		if (!d->e[c].owner) continue;
+		unsigned *refs = (unsigned *)(arena_base + c * SHM9_POOL);
+		for (unsigned long i = 0; i < per; i++) {
+			unsigned n = l[c * per + i], have = refs[i] & ~SLOT_INFLIGHT;
+			if (n) __atomic_fetch_sub(&refs[i], n < have ? n : have, __ATOMIC_SEQ_CST);
+		}
+	}
+}
+
+static int arena_chunk_held(unsigned long c) {
+	unsigned *refs = (unsigned *)(arena_base + c * SHM9_POOL);
+	for (unsigned long i = 0; i < SHM9_POOL / SHM9_PAGE; i++)
+		if (refs[i] & ~SLOT_INFLIGHT) return 1;
+	return 0;
+}
+
+/* Claim a chunk for this process; its offset, or 0. Caller holds shm_lock and
+ * has the arena attached. */
+static unsigned long arena_claim(int ledger) {
+	arena_dir *d = (arena_dir *)arena_base;
+	int me = proc_pid ? proc_pid : getpid();
+	for (;;) {      /* cross-process lock; a holder that died is robbed */
+		int h = __sync_val_compare_and_swap(&d->lock, 0, me);
+		if (h == 0) break;
+		if (h != me && !pid_alive(h) && __sync_bool_compare_and_swap(&d->lock, h, me)) break;
+		usleep(1000);
+	}
+	long now = time(0);
+	for (unsigned long c = 1; c < ARENA_CHUNKS; c++) {
+		arena_ent *e = &d->e[c];
+		if (!e->owner || e->reaped || pid_alive(e->owner)) continue;
+		if (e->ledger) arena_reap_ledger(d, c * SHM9_POOL);
+		e->reaped = 1;
+		e->dead_since = now;
+	}
+	unsigned long got = 0;
+	for (int hurry = 0; hurry < 2 && !got; hurry++)
+		for (unsigned long c = 1; c < ARENA_CHUNKS; c++) {
+			arena_ent *e = &d->e[c];
+			if (e->owner && e->reaped && (hurry || now - e->dead_since >= cc9_shm_dead_grace) && !arena_chunk_held(c)
+			    && n9_segfree((void *)(arena_base + c * SHM9_POOL), SHM9_POOL) >= 0)
+				memset(e, 0, sizeof *e);        /* memory given back; reads as zeros again */
+			if (!e->owner && !got) got = c;
+		}
+	if (got) {
+		d->e[got].ledger = ledger;
+		d->e[got].reaped = 0;
+		d->e[got].owner = me;
+	}
+	__sync_lock_release(&d->lock);
+	if (!got) errno = ENOMEM;
+	return got * SHM9_POOL;
+}
+
+/* First time this process has the arena attached: a chunk of its own, which also
+ * holds its ledger, before it takes its first reference. */
+static void arena_attached(unsigned long base) {
+	if (arena_base) return;
+	arena_base = base;
+	arena_first = arena_claim(1);
+	if (arena_first) my_ledger = (unsigned short *)(base + arena_first + SHM9_HDR);
+	shm_trace("chunk", arena_name, base + arena_first, SHM9_POOL, arena_first ? 0 : -1, 0);
+}
+
+/* pool_ensure for the arena. Caller holds shm_lock. */
+static int arena_pool(void) {
+	unsigned long va, len, start;
+	if (pool_fd < 0) {
+		char path[64];
+		for (int i = 0; read_ctl(arena_name, &va, &len) < 0; i++) {
+			/* absent: make it. Lost the race to a sibling: wait for its ctl.
+			 * Never appears: a name whose memory is gone; replace it. */
+			int fd = create_seg(arena_name, ARENA_VA, ARENA_SIZE);
+			if (fd >= 0) { pool_fd = fd; break; }
+			if (i == 200) { snprintf(path, sizeof path, "#g/%s", arena_name); n9_remove(path); }
+			if (i > 210) return -1;
+			usleep(10000);
+		}
+		snprintf(path, sizeof path, "#g/%s/data", arena_name);
+		if (pool_fd < 0) pool_fd = (int)n9_open(path, ORDWR);
+		if (pool_fd < 0) { errno = cc9_errno_from_errstr(); return -1; }
+		fcntl(pool_fd, F_SETFD, FD_CLOEXEC);
+	}
+	if (!pool_pin_locked(arena_name)) return -1;    /* attaches and claims on first use */
+	start = arena_first;
+	if (pool_base) start = arena_claim(0);          /* the current chunk is full */
+	if (!start) { errno = ENOMEM; return -1; }
+	if (!pool_base) pool_gen++;                     /* chunks share one free-list and generation */
+	pool_base = arena_base;
+	pool_off = start + SHM9_HDR + (start == arena_first ? ARENA_LEDGER : 0);
+	pool_end = start + SHM9_POOL;
+	strcpy(pool_name, arena_name);
+	pool_pid = getpid();
+	return 0;
+}
+
 static int pool_ensure(void) {
 	/* Share the pool across rfork(RFMEM) siblings: a non-empty pool_name means a
 	 * thread of THIS process (this file's statics + the #g memory are shared) already
@@ -411,6 +573,7 @@ static int pool_ensure(void) {
 	 * (Old gate keyed on pool_pid==getpid(), which forced every sibling to mint its
 	 * own pool — the root of the NSEG exhaustion on heavy pages.) */
 	if (pool_name[0]) return 0;
+	if (arena_on()) return arena_pool();
 	/* First pool in this process: reap any pool whose creator crashed/was
 	 * killed (dead pid, attached nowhere) so a previous run's leaked 256 MiB
 	 * segments don't count against the ~100-entry #g cap. Self-healing — no
@@ -434,6 +597,7 @@ static int pool_ensure(void) {
 	fcntl(fd, F_SETFD, FD_CLOEXEC);
 	pool_fd = fd;
 	strcpy(pool_name, name);
+	pool_end = SHM9_POOL;
 	pool_off = SHM9_HDR;   /* the slot-refcount table lives in the first pages */
 	pool_pid = getpid();
 	/* New pool: bump the generation and drop the free-list (its slots were
@@ -449,6 +613,38 @@ static int pool_ensure(void) {
 	return 0;
 }
 
+static void freelist_join_locked(void) {
+	for (int i = 0; i < free_n; i++) {
+		if (slot_count(pool_base, freelist[i].off)) continue;
+		for (int j = 0; j < free_n; j++) {
+			if (j == i || freelist[i].off + freelist[i].len != freelist[j].off
+			    || freelist[j].off % SHM9_POOL == 0 || slot_count(pool_base, freelist[j].off)) continue;
+			freelist[i].len += freelist[j].len;
+			freelist[i].given &= freelist[j].given;
+			if (freelist[j].t > freelist[i].t) freelist[i].t = freelist[j].t;
+			freelist[j] = freelist[--free_n];
+			if (i == free_n) i = j;                 /* i itself was the one moved */
+			j = -1;                                 /* look for the next neighbour */
+		}
+	}
+}
+
+/* Release the pages of big free slots nobody has touched for two seconds (sooner
+ * would only make a double-buffered canvas refault its memory every frame).
+ * Looks at most once a second; caller holds shm_lock. */
+static void freelist_give_back_locked(void) {
+	static long last;
+	long now = time(0);
+	if (now == last) return;
+	last = now;
+	for (int i = 0; i < free_n; i++)
+		if (!freelist[i].given && freelist[i].len >= (1ul << 20) && now - freelist[i].t >= 2
+		    && slot_count(pool_base, freelist[i].off) == 0) {
+			n9_segfree((void *)(pool_base + freelist[i].off), freelist[i].len);
+			freelist[i].given = 1;
+		}
+}
+
 int cc9_shm_create(unsigned long size) {
 	/* A 0-byte anonymous buffer is legitimate (e.g. an empty content-blocker
 	 * list): Core::AnonymousBuffer requests the fd but never maps it. POSIX
@@ -459,10 +655,11 @@ int cc9_shm_create(unsigned long size) {
 	/* Bigger than a whole pool's USABLE space (the pool opens with the slot
 	 * refcount table) is genuinely too big: minting a fresh pool would not help,
 	 * and the bump path below assumes a fresh pool can always fit the request. */
-	if (len > SHM9_POOL - SHM9_HDR) { errno = ENOMEM; return -1; }
+	if (len > SHM9_POOL - SHM9_HDR - (arena_on() ? ARENA_LEDGER : 0)) { errno = ENOMEM; return -1; }
 
 	n9_semacquire(&shm_lock, 1);
 	if (pool_ensure() < 0) { n9_semrelease(&shm_lock, 1); return -1; }
+	freelist_give_back_locked();
 	unsigned long off;
 	int reused = 0;
 	/* Reuse a freed slot from the current pool first (first-fit). This is what
@@ -474,22 +671,31 @@ int cc9_shm_create(unsigned long size) {
 	 * a peer we exported it to may still hold an fd or a mapping (see the
 	 * slot-refcount comment above). Reusing one of those would alias two
 	 * unrelated buffers onto the same memory. */
+	for (int pass = 0; pass < 2 && !reused; pass++) {
+	/* Nothing fits: join free neighbours before touching fresh memory, or a page
+	 * that resizes its canvases nibbles the pool into pieces too small to use. */
+	if (pass) freelist_join_locked();
 	for (int i = 0; i < free_n; i++) {
 		if (freelist[i].len >= len && slot_count(pool_base, freelist[i].off) == 0) {
 			off = freelist[i].off;
 			unsigned long rem_off = off + len, rem_len = freelist[i].len - len;
+			long rem_t = freelist[i].t;
+			int rem_given = freelist[i].given;
 			freelist[i] = freelist[--free_n];       /* swap-remove */
 			if (rem_len && free_n < SHM_FREEMAX) {   /* keep the tail carve reusable */
 				freelist[free_n].off = rem_off;
 				freelist[free_n].len = rem_len;
+				freelist[free_n].t = rem_t;
+				freelist[free_n].given = rem_given;
 				free_n++;
 			}
 			reused = 1;
 			break;
 		}
 	}
+	}
 	if (!reused) {
-		if (pool_off + len > SHM9_POOL) {
+		if (pool_off + len > pool_end) {
 			/* no free slot AND no bump space — mint a NEW pool. Rare now that the
 			 * free-list bounds a churny session; a genuinely growing working set
 			 * still attaches a few more 256M pools (bounded by the 1 GiB pid VA
@@ -698,6 +904,10 @@ adopted:
 	free_slot->refs = 1;                        /* this mmap, or the pin */
 	free_slot->pinned = (mode == POOL_PIN);
 	free_slot->lru = ++shm_tick;
+	if (arena_on() && strcmp(name, arena_name) == 0) {
+		if (mode != POOL_PIN) { free_slot->pinned = 1; free_slot->refs++; }  /* never detach it */
+		arena_attached((unsigned long)got);
+	}
 	return (unsigned long)got;
 }
 
@@ -946,6 +1156,10 @@ void cc9_shm_fork_child_reset(void) {
 	pool_off = 0;
 	pool_base = 0;
 	pool_pid = 0;
+	pool_end = SHM9_POOL;
+	arena_base = arena_first = 0;    /* the parent's chunk and ledger are not ours */
+	my_ledger = 0;
+	proc_pid = getpid();
 	pool_gen++;              /* invalidate any inherited buffer's pool generation */
 	slab_base = 0;
 	slab_next = 0;           /* child picks a fresh slab keyed on its own pid */

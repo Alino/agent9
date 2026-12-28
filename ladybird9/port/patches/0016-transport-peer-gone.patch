@@ -1,0 +1,36 @@
+diff --git a/Libraries/LibIPC/TransportPlan9.cpp b/Libraries/LibIPC/TransportPlan9.cpp
+index 1b4507acbf..385dfd6fda 100644
+--- a/Libraries/LibIPC/TransportPlan9.cpp
++++ b/Libraries/LibIPC/TransportPlan9.cpp
+@@ -302,7 +302,12 @@ void TransportPlan9::post_message(MessageDataType bytes, Vector<Attachment>& att
+     if (!bytes.is_empty())
+         memcpy(payload_storage, bytes.data(), bytes.size());
+ 
+-    MUST(transfer(message_buffer.span()));
++    // A peer that is gone is no reason to go down with it: a WebContent process
++    // is replaced on a cross-site navigation while RequestServer still has a
++    // request to report finished. As TransportSocket does, drop the message; the
++    // read side sees the closed connection and shuts it down.
++    if (auto result = transfer(message_buffer.span()); result.is_error())
++        dbgln("TransportPlan9::post_message: dropped a message of {} bytes: {}", bytes.size(), result.error());
+ }
+ 
+ ErrorOr<void> TransportPlan9::transfer(ReadonlyBytes bytes_to_write)
+@@ -313,6 +318,8 @@ ErrorOr<void> TransportPlan9::transfer(ReadonlyBytes bytes_to_write)
+ 
+         if (maybe_nwritten.is_error()) {
+             auto error = maybe_nwritten.release_error();
++            if (error.code() == EINTR)
++                continue;
+             if (error.code() != EWOULDBLOCK && error.code() != EAGAIN)
+                 return error;
+ 
+@@ -325,6 +332,8 @@ ErrorOr<void> TransportPlan9::transfer(ReadonlyBytes bytes_to_write)
+             auto result = ::poll(&pollfd, 1, -1);
+             if (result == 1)
+                 continue;
++            if (result < 0 && errno == EINTR)
++                continue;
+             if (result < 0)
+                 return Error::from_syscall("poll"sv, errno);
+             dbgln("TransportPlan9::transfer: Unexpected poll result {}", result);
