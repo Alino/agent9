@@ -6,6 +6,23 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#ifdef __aarch64__
+/* arm64: FPSR cumulative flags / FPCR rounding field, and a fenv_t laid out as
+ * openlibm's (FreeBSD arm64): FPCR in the high word, FPSR in the low word. */
+#define FE_INVALID   0x01
+#define FE_DIVBYZERO 0x02
+#define FE_OVERFLOW  0x04
+#define FE_UNDERFLOW 0x08
+#define FE_INEXACT   0x10
+#define FE_ALL_EXCEPT (FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW|FE_UNDERFLOW|FE_INEXACT)
+#define FE_TONEAREST  0x0
+#define FE_UPWARD     0x1
+#define FE_DOWNWARD   0x2
+#define FE_TOWARDZERO 0x3
+typedef unsigned long fenv_t;
+typedef unsigned long fexcept_t;
+#define FE_DFL_ENV ((const fenv_t *)-1)
+#else
 #define FE_INVALID   0x01
 #define FE_DENORM    0x02            /* x86 extension; not in FE_ALL_EXCEPT */
 #define FE_DIVBYZERO 0x04
@@ -31,6 +48,8 @@ typedef struct {
 } fenv_t;
 typedef unsigned short fexcept_t;
 #define FE_DFL_ENV ((const fenv_t *)-1)
+
+#endif
 
 int feclearexcept(int);
 int fetestexcept(int);

@@ -36,7 +36,7 @@ void cc9_set_thread_stack(long n){ cc9_thread_stack = n; }
  * murdering them — while the actual threads never died. */
 /* stack = the raw malloc pointer (what gets freed); stkbase = the pow2-aligned
  * base the thread actually runs above (see the TL1 redzone in pthread_create). */
-typedef struct { void *(*start)(void *); void *arg; void *ret; int joinsem; int done; int detached; void *stack; unsigned long stkbase; unsigned long stksize; unsigned long pid; unsigned long realpid; } n9_thread;
+typedef struct { void *(*start)(void *); void *arg; void *ret; int joinsem; int done; int detached; void *stack; unsigned long stkbase; unsigned long stksize; unsigned long pid; unsigned long realpid; unsigned long sigmask; } n9_thread;
 
 /* Identify the current thread WITHOUT a real getpid (/dev/pid isn't in the
  * listener namespace, and main's BSS stack has no kernel TOS). Each thread has a
@@ -110,7 +110,12 @@ static unsigned long stk_maxal = STK_MINALIGN; /* largest alignment in use: boun
  * through). Same lock-free TSO discipline as cur_pid: `used` is read first, the
  * scalar range after, t is never dereferenced, and th_hi bounds everything. */
 static int th_slot(void){
-	unsigned long sp; __asm__ volatile("movq %%rsp,%0":"=r"(sp));
+	unsigned long sp;
+#ifdef __aarch64__
+	__asm__ volatile("mov %0, sp":"=r"(sp));
+#else
+	__asm__ volatile("movq %%rsp,%0":"=r"(sp));
+#endif
 	if(on_main_stack(sp)) return -1;   /* main: O(1), no scan */
 	unsigned long maxal = stk_maxal, flo = stk_floor;
 	for(unsigned long al = STK_MINALIGN; al <= maxal; al <<= 1){
@@ -258,14 +263,24 @@ extern long n9_pwrite(int, const void *, long, long long);
  * every tool call quietly killed the poll-layer thread feeding the keyboard,
  * and typing stopped working for the rest of the session. */
 void cc9_threads_child_reset(void){
+	/* ...except the caller's own slot. fork() from a worker thread leaves the
+	 * child running on that worker's stack, and the slot is where its errno,
+	 * pthread keys and emulated TLS live: wipe it and the child resolves as
+	 * "main" and reads the main thread's TLS (CPython then finds the wrong
+	 * thread state and dies in PyOS_AfterFork_Child). cc9_kill_threads skips
+	 * the caller's own entry, so keeping it posts no notes. */
+	int me = th_slot();
 	for(int i = 0; i < MAXTH; i++){
+		if(i == me) continue;
 		th_tab[i].used = 0;
 		th_tab[i].dead = 0;
 		th_tab[i].pid = 0;
 		th_tab[i].t = 0;
 	}
-	th_hi = 0;
+	th_hi = me < 0 ? 0 : me + 1;
 	th_lock = 1;
+	/* the recorded main pid is the parent's; this proc is the child's only one */
+	{ extern unsigned cc9_tos_pid(void); extern unsigned long cc9_main_realpid_set(unsigned long); cc9_main_realpid_set(cc9_tos_pid()); }
 }
 
 void cc9_kill_threads(void){
@@ -285,6 +300,15 @@ void cc9_kill_threads(void){
 		long fd = n9_open(path, 1 /*OWRITE*/);
 		long wr = -2;
 		if(fd>=0){ wr = n9_pwrite((int)fd,"kill",4,-1); n9_close((int)fd); }
+		/* A note does not reach a proc blocked where the kernel will not be
+		 * interrupted (h9: an accept or a read on a host-backed /net
+		 * conversation). Such a thread would outlive the process, holding its
+		 * fds open, and whoever waits for end of file on one of them waits for
+		 * ever. So ask the kernel as well: "kill" on ctl ends the proc when it
+		 * next can, and a thread that has already gone ignores it. */
+		path[k-4]='c'; path[k-3]='t'; path[k-2]='l'; path[k-1]=0;
+		{ long cfd = n9_open(path, 1 /*OWRITE*/);
+		  if(cfd>=0){ n9_pwrite((int)cfd,"kill",4,-1); n9_close((int)cfd); } }
 		{ extern char *getenv(const char *);
 		  if(getenv("CC9_EXIT_TRACE")){
 			char b[64]; int k=0;
@@ -307,6 +331,7 @@ void cc9_kill_threads(void){
  * so the overflow abort needs it to take main down too. 0 = never captured. */
 extern unsigned cc9_tos_pid(void);
 static unsigned long main_realpid = 0;
+unsigned long cc9_main_realpid_set(unsigned long p){ main_realpid = p; return p; }
 static void note_kill(unsigned long pid){   /* single-proc /proc/PID/note — NOT notepg (that hits the listen1 parent) */
 	if(!pid) return;
 	char path[40]; int k=0;
@@ -394,6 +419,13 @@ static unsigned long cur_pid(void){
 	return s < 0 ? 1 : th_tab[s].pid;   /* no slot == main thread */
 }
 
+/* POSIX signal mask, one per thread (slot 0 is main). Kept outside th_tab and
+ * found by stack pointer, so the note handler can read it without touching
+ * emulated TLS (which may allocate). A new thread starts with its creator's. */
+static unsigned long th_sigmask[MAXTH + 1];
+unsigned long *cc9_sigmask_slot(void){ return &th_sigmask[th_slot() + 1]; }
+int cc9_is_main_thread(void){ return th_slot() < 0; }
+
 /* Per-thread __cxa_thread_atexit: thread_local destructors + promise::
  * set_value_at_thread_exit must run when THIS thread exits, not at process exit.
  * Keyed by cur_pid(); the trampoline runs the current thread's list (LIFO) after
@@ -474,6 +506,7 @@ static void thread_teardown(n9_thread *t){
 static void trampoline(void *p){
 	n9_thread *t = (n9_thread *)p;
 	cc9_fpmask();   /* this rfork child has fresh FP state — mask FP exceptions */
+	{ extern void cc9_thread_mark(void) __attribute__((weak)); if (cc9_thread_mark) cc9_thread_mark(); }   /* see posix_llvm.c */
 	{ extern void cc9_prof_arm(void); cc9_prof_arm(); }   /* CC9_PROF: alarms are per-proc, and a cc9 thread IS a proc */
 	/* Register (tid, t, stack-range) BEFORE releasing the handoff the creator
 	 * waits on, so by the time pthread_create returns the thread is findable AND
@@ -483,6 +516,7 @@ static void trampoline(void *p){
 	n9_semacquire(&th_lock,1);
 	for(int i=0;i<MAXTH;i++) if(!th_tab[i].used){
 		th_tab[i].pid=t->pid; th_tab[i].t=t; th_tab[i].stklo=lo; th_tab[i].stkhi=hi; th_tab[i].errno_v=0; th_tab[i].dead=0;
+		th_sigmask[i + 1] = t->sigmask;
 		((unsigned long *)lo)[-4] = (unsigned long)i;   /* TL1 stash: %rsp&~(al-1) finds this (read by self only) */
 		/* Slots are recycled after join: drop the previous owner's emutls and TSD
 		 * arrays or this thread would inherit ITS thread_locals / key values. (The
@@ -544,6 +578,7 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*start)(voi
 	static int tid_lock = 1;
 	n9_semacquire(&tid_lock,1); unsigned long tid = ++tid_ctr; n9_semrelease(&tid_lock,1);
 	t->start=start; t->arg=arg; t->ret=0; t->joinsem=0; t->done=0; t->detached=0; t->pid=tid; t->realpid=0;
+	t->sigmask = *cc9_sigmask_slot();
 	/* attr stacksize wins (POSIX); cc9_set_thread_stack is the legacy global knob
 	 * for callers that can't pass an attr; STACKSIZE is the floor. */
 	size_t ss = attr && attr->stacksize > STACKSIZE ? (size_t)attr->stacksize
@@ -596,32 +631,60 @@ int pthread_join(pthread_t pid, void **ret){
 	return 0;
 }
 
-/* pthread_kill: on Plan 9 the only thing we can actually deliver to another
- * thread is a "kill" note (threads are rfork(RFPROC) procs). So:
- *   sig == 0        -> POSIX existence check, the common real use
- *   sig == SIGKILL  -> post "kill" to /proc/realpid/note
- *   anything else   -> EINVAL, rather than pretend we delivered a signal
+/* pthread_kill: threads are rfork(RFPROC) procs, so a signal for one thread is
+ * a note posted to that proc (cc9_sig_post, posix_llvm.c); its note handler
+ * runs the handler there. SIGKILL posts "kill". sig 0 is the existence check.
  * The t->done guard is not optional: Plan 9 reuses pids, so a note aimed at a
  * finished thread can land on an unrelated proc (see cc9_kill_threads). */
+/* Post a signal's note to a thread. A full note queue usually clears at once,
+ * so wait a little for room. If it does not, the thread is not taking notes at
+ * all (it is in a call a note cannot interrupt, such as a write to a socket
+ * under h9), and saying the signal was sent would have the caller wait for a
+ * handler that is not going to run: that is EAGAIN. */
+static int post_coalesced(int pid, int sig){
+	extern int cc9_sig_post(int, int, const char *);
+	extern long n9_sleep(long);
+	for(int i = 0; i < 50; i++){
+		int r = cc9_sig_post(pid, sig, "/note");
+		if(r == 0) return 0;
+		if(r != -2) return 3;      /* ESRCH */
+		n9_sleep(1);
+	}
+	return 11;                 /* EAGAIN */
+}
 int pthread_kill(pthread_t pid, int sig){
+	extern int cc9_sig_post(int, int, const char *);
+	extern int getpid(void), raise(int);
+	if(sig < 0 || sig >= 32) return 22;   /* EINVAL */
+	if((unsigned long)pid == cur_pid()){ if(sig) raise(sig); return 0; }
+	if((unsigned long)pid == 1){          /* the main thread */
+		if(sig == 0) return 0;
+		return post_coalesced(getpid(), sig);
+	}
 	n9_thread *t = find_thread(pid);
 	if(!t) return 3;               /* ESRCH */
 	if(sig == 0) return 0;
-	if(sig != 9) return 22;        /* EINVAL: SIGKILL is all Plan 9 gives us */
 	if(t->done || t->realpid == 0) return 3;   /* never note a possibly-reused pid */
-	{
-		char path[40]; int k=0;
-		for(const char *p="/proc/"; *p; p++) path[k++]=*p;
-		char num[20]; int n=0; unsigned long v=t->realpid;
-		do { num[n++]='0'+(v%10); v/=10; } while(v);
-		while(n>0) path[k++]=num[--n];
-		for(const char *p="/note"; *p; p++) path[k++]=*p;
-		path[k]=0;
-		long fd = n9_open(path, 1 /*OWRITE*/);
-		if(fd<0) return 3;
-		n9_pwrite((int)fd, "kill", 4, -1);
-		n9_close((int)fd);
-	}
+	return post_coalesced((int)t->realpid, sig);
+}
+
+/* Knock a thread out of a blocking system call without running anything in it:
+ * the "cc9wake" note is swallowed by the note handler (crt0.c), and the call it
+ * interrupted fails with "interrupted". */
+int cc9_thread_wake(unsigned long pid){
+	n9_thread *t = find_thread(pid);
+	if(!t || t->done || t->realpid == 0) return -1;
+	char path[40]; int k=0;
+	for(const char *p="/proc/"; *p; p++) path[k++]=*p;
+	char num[20]; int n=0; unsigned long v=t->realpid;
+	do { num[n++]='0'+(v%10); v/=10; } while(v);
+	while(n>0) path[k++]=num[--n];
+	for(const char *p="/note"; *p; p++) path[k++]=*p;
+	path[k]=0;
+	long fd = n9_open(path, 1 /*OWRITE*/);
+	if(fd<0) return -1;
+	n9_pwrite((int)fd, "cc9wake", 7, -1);
+	n9_close((int)fd);
 	return 0;
 }
 
@@ -784,42 +847,52 @@ static void cond_enqueue(pthread_cond_t *c, cc9_cwaiter *w){
 }
 int pthread_cond_init(pthread_cond_t *c, const pthread_condattr_t *a){ (void)a; c->lk=0; c->pad=0; c->head=0; c->tail=0; return 0; }
 int pthread_cond_destroy(pthread_cond_t *c){ (void)c; return 0; }
-int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m){
+/* One wait routine for both forms. ts is an absolute CLOCK_REALTIME deadline
+ * (libc++/pthread pass it that way) or null for no deadline. A note can cut the
+ * sleep short: if no signal handler ran (the profiler's timer, say) the wait
+ * simply resumes; if one did, the waiter leaves its queue and returns 0 — a
+ * spurious wakeup, which POSIX allows and which lets the caller notice the
+ * signal (CPython's lock waits depend on it). On timeout or interruption the
+ * waiter de-queues itself under c->lk; if a signal raced in (dq set + sem
+ * posted), it consumes the token and reports success — race-free. */
+extern volatile unsigned cc9_sig_gen;
+extern long n9raw_semacquire(int *, int);
+extern int *__n9_errno(void);
+static int cond_wait_until(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts){
 	cc9_cwaiter w;
 	cond_enqueue(c, &w);
 	pthread_mutex_unlock(m);
-	n9_semacquire(&w.sem, 1);             /* wait on my own semaphore */
-	pthread_mutex_lock(m);
-	return 0;
-}
-/* Real timed wait: deadline is an absolute CLOCK_REALTIME time (libc++/pthread
- * pass it that way). On timeout, de-queue self under c->lk; if a signal raced in
- * (dq set + sem posted), consume it and report success — race-free. */
-int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts){
-	cc9_cwaiter w;
-	cond_enqueue(c, &w);
-	pthread_mutex_unlock(m);
-	struct timespec now; clock_gettime(0 /*CLOCK_REALTIME*/, &now);
-	long ms = (long)(ts->tv_sec - now.tv_sec)*1000 + (ts->tv_nsec - now.tv_nsec)/1000000;
-	if(ms < 0) ms = 0;
-	long r = n9_tsemacquire(&w.sem, ms);
+	unsigned gen = cc9_sig_gen;
+	long r;
+	for(;;){
+		if(ts){
+			struct timespec now; clock_gettime(0 /*CLOCK_REALTIME*/, &now);
+			long ms = (long)(ts->tv_sec - now.tv_sec)*1000 + (ts->tv_nsec - now.tv_nsec)/1000000;
+			if(ms < 0) ms = 0;
+			r = n9_tsemacquire(&w.sem, ms);
+		} else
+			r = n9raw_semacquire(&w.sem, 1);
+		if(r >= 0 || cc9_sig_gen != gen) break;   /* r<0: a note; go back unless a handler ran */
+	}
 	int rc = 0;
 	if(r != 1){
 		cond_lock(c);
-		if(w.dq){                                  /* signal dequeued+posted us as we timed out */
+		if(w.dq){                                  /* signal dequeued+posted us as we gave up */
 			n9_tsemacquire(&w.sem, 0);             /* consume the token (non-blocking) */
 			rc = 0;
 		} else {                                   /* still queued: unlink self */
 			cc9_cwaiter *p=(cc9_cwaiter*)c->head, *prev=0;
 			while(p && p!=&w){ prev=p; p=p->next; }
 			if(p==&w){ if(prev) prev->next=w.next; else c->head=w.next; if(c->tail==(void*)&w) c->tail=(void*)prev; }
-			rc = 110 /*ETIMEDOUT*/;
+			rc = r == 0 ? 110 /*ETIMEDOUT*/ : 0;
 		}
 		cond_unlock(c);
 	}
 	pthread_mutex_lock(m);
 	return rc;
 }
+int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m){ return cond_wait_until(c, m, 0); }
+int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts){ return cond_wait_until(c, m, ts); }
 int pthread_cond_signal(pthread_cond_t *c){
 	cond_lock(c);
 	cc9_cwaiter *w=(cc9_cwaiter*)c->head;
@@ -1126,13 +1199,12 @@ int pthread_rwlock_trywrlock(pthread_rwlock_t *l){
 
 int sched_yield(void){ n9_sleep(0); return 0; }
 int nanosleep(const struct timespec *req, struct timespec *rem){
-	(void)rem;
+	unsigned gen = cc9_sig_gen;
 	if(!req) return 0;
-	long total_ms = req->tv_sec*1000 + req->tv_nsec/1000000;
+	long total_ms = req->tv_sec*1000 + (req->tv_nsec + 999999)/1000000;   /* rounded up: a sleep may not end early */
 	if(total_ms <= 0){ if(req->tv_nsec) n9_sleep(1); return 0; }
-	/* Sleep against a wall-clock deadline so a note (e.g. SIGALRM from setitimer)
-	 * that interrupts the SLEEP syscall doesn't cut the sleep short — std::thread
-	 * sleep_for must honor the full duration across signals. */
+	/* Sleep against a wall-clock deadline so a note that runs no signal handler
+	 * (the profiler's timer) doesn't cut the sleep short. */
 	extern int clock_gettime(int, struct timespec*);
 	struct timespec t; clock_gettime(0 /*CLOCK_REALTIME*/, &t);
 	long long deadline = (long long)t.tv_sec*1000 + t.tv_nsec/1000000 + total_ms;
@@ -1142,6 +1214,14 @@ int nanosleep(const struct timespec *req, struct timespec *rem){
 		long remms = (long)(deadline - now);
 		if(remms <= 0) break;
 		n9_sleep(remms);
+		if(cc9_sig_gen != gen){   /* a signal handler ran: POSIX says stop and report what is left */
+			clock_gettime(0, &t);
+			long long left = deadline - ((long long)t.tv_sec*1000 + t.tv_nsec/1000000);
+			if(left <= 0) break;
+			if(rem){ rem->tv_sec = (long)(left/1000); rem->tv_nsec = (long)(left%1000)*1000000; }
+			*__n9_errno() = 4 /*EINTR*/;
+			return -1;
+		}
 	}
 	return 0;
 }
@@ -1154,7 +1234,14 @@ typedef struct { int v; } cc9_sem_t;
 int sem_init(cc9_sem_t *s, int pshared, unsigned int value){ (void)pshared; s->v = (int)value; return 0; }
 int sem_destroy(cc9_sem_t *s){ (void)s; return 0; }
 int sem_post(cc9_sem_t *s){ n9_semrelease(&s->v, 1); return 0; }
-int sem_wait(cc9_sem_t *s){ n9_semacquire(&s->v, 1); return 0; }
+/* a wait cut short by a signal whose handler ran fails with EINTR (POSIX) */
+int sem_wait(cc9_sem_t *s){
+	unsigned gen = cc9_sig_gen;
+	for(;;){
+		if(n9raw_semacquire(&s->v, 1) >= 0) return 0;
+		if(cc9_sig_gen != gen){ *__n9_errno() = 4 /*EINTR*/; return -1; }
+	}
+}
 int sem_trywait(cc9_sem_t *s){
 	if(n9_tsemacquire(&s->v, 0) == 1) return 0;
 	*__n9_errno() = 11 /*EAGAIN*/; return -1;
@@ -1163,7 +1250,16 @@ int sem_timedwait(cc9_sem_t *s, const struct timespec *abs){
 	struct timespec now; clock_gettime(0, &now);
 	long ms = (long)(abs->tv_sec - now.tv_sec)*1000 + (abs->tv_nsec - now.tv_nsec)/1000000;
 	if(ms < 0) ms = 0;
-	if(n9_tsemacquire(&s->v, ms) == 1) return 0;
+	unsigned gen = cc9_sig_gen;
+	for(;;){
+		long r = n9_tsemacquire(&s->v, ms);
+		if(r == 1) return 0;
+		if(r == 0) break;
+		if(cc9_sig_gen != gen){ *__n9_errno() = 4 /*EINTR*/; return -1; }
+		clock_gettime(0, &now);
+		ms = (long)(abs->tv_sec - now.tv_sec)*1000 + (abs->tv_nsec - now.tv_nsec)/1000000;
+		if(ms < 0) ms = 0;
+	}
 	*__n9_errno() = 110 /*ETIMEDOUT*/; return -1;
 }
 int sem_getvalue(cc9_sem_t *s, int *out){ *out = s->v; return 0; }
@@ -1203,3 +1299,9 @@ int pthread_condattr_destroy(pthread_condattr_t *a){ (void)a; return 0; }
 int pthread_condattr_setclock(pthread_condattr_t *a, int c){ (void)a; (void)c; return 0; }
 int pthread_setname_np(pthread_t t, const char *n){ (void)t; (void)n; return 0; }
 int pthread_getname_np(pthread_t t, char *buf, size_t n){ (void)t; if(n) buf[0]=0; return 0; }
+
+/* fork() child: the threads that might have held these are not in the child,
+ * so its copies start free. (Called from fork(), after cc9_threads_child_reset.) */
+void cc9_pthread_locks_child_reset(void){
+	create_lock = 1; dead_lock = 1; tae_lock = 1; tls_lock = 1; emutls_lock = 1; rw_glock = 1;
+}

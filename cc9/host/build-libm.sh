@@ -37,6 +37,11 @@ for f in "$OL"/ld80/*.c; do
   "$LLVM/clang" "${cflags[@]}" -c "$f" -o "$O/$b.o"
 done
 
+# 3) fma: s_fma.c under another name, behind runtime/fma.c, which corrects the
+#    sign of an underflowed result (see that file).
+"$LLVM/clang" "${cflags[@]}" -Dfma=cc9_ol_fma -c "$OL/src/s_fma.c" -o "$O/s_fma.o"
+"$LLVM/clang" "${cflags[@]}" -c "$CC9/runtime/fma.c" -o "$O/cc9_fma.o"
+
 rm -f "$CC9/lib/libcc9m.a"
 "$LLVM/llvm-ar" rcs "$CC9/lib/libcc9m.a" "$O"/*.o
 echo "built $CC9/lib/libcc9m.a ($("$LLVM/llvm-ar" t "$CC9/lib/libcc9m.a" | wc -l | tr -d ' ') objects)"

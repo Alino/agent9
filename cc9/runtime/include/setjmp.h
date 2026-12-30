@@ -1,7 +1,11 @@
 #ifndef _SETJMP_H
 #define _SETJMP_H
 /* jmp_buf holds rbx,rbp,r12,r13,r14,r15,rsp,rip — 8 quadwords (see setjmp.s). */
+#ifdef __aarch64__
+typedef long jmp_buf[22];   /* x19..x30, sp, d8..d15 (setjmp_arm64.s) */
+#else
 typedef long jmp_buf[8];
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif

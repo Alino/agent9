@@ -49,7 +49,8 @@ extern long n9_segdetach(void *);
 extern void n9_semacquire(int *, int);
 extern void n9_semrelease(int *, int);
 extern int cc9_errno_from_errstr(void);
-extern int getpid(void);
+extern int cc9_proc_pid(void);
+#define getpid cc9_proc_pid   /* per proc here: segments are attached proc by proc */
 extern long n9_errstr(char *, unsigned long);
 
 /* CC9_SHM_TRACE diagnostic (off by default): one line per create/import/attach

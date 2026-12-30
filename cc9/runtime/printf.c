@@ -49,10 +49,21 @@ static int n9_round(const char *g, int ng, int sticky, int n, char *out, int E){
 static int n9_digits(long double x, int n, char *out){
 	if(x == 0){ for(int i=0;i<n;i++)out[i]='0'; return 0; }
 	unsigned long long M; unsigned short se;
+#if __LDBL_MANT_DIG__ == 53
+	/* long double is IEEE double here (the arm64 build): rebuild the same
+	 * 64-bit-mantissa view from the double's 52+1 bits. */
+	unsigned long long bits; __builtin_memcpy(&bits,&x,8);
+	se = (unsigned short)((bits>>52)&0x7ff);
+	M = ((bits & ((1ULL<<52)-1)) | (1ULL<<52)) << 11;
+	int be = se;
+	if(be){
+		int E2 = be - 1023 - 63;             /* value = M * 2^E2 */
+#else
 	__builtin_memcpy(&M,&x,8); __builtin_memcpy(&se,(char*)&x+8,2);
 	int be = se & 0x7fff;
 	if(be){
 		int E2 = be - 16383 - 63;            /* value = M * 2^E2 */
+#endif
 		if(E2 >= -63 && E2 <= 0){
 			int shift = -E2;                 /* 0..63 */
 			unsigned long long I = shift ? (M >> shift) : M;
@@ -253,7 +264,7 @@ int vsnprintf(char *out, size_t n, const char *f, va_list ap){
 		int width=0; if(*f=='*'){ width=__builtin_va_arg(ap,int); f++; if(width<0){left=1;width=-width;} }
 		else while(*f>='0'&&*f<='9'){ width=width*10+(*f-'0'); f++; }
 		int prec=-1; if(*f=='.'){ f++; prec=0; if(*f=='*'){ prec=__builtin_va_arg(ap,int); f++; if(prec<0)prec=-1; } else while(*f>='0'&&*f<='9'){ prec=prec*10+(*f-'0'); f++; } }
-		int lng=0; while(*f=='l'){lng++;f++;} int isL=0; if(*f=='L'){isL=1;f++;} if(*f=='h'){f++; if(*f=='h')f++;} if(*f=='z'||*f=='j'||*f=='t')f++;
+		int lng=0; while(*f=='l'){lng++;f++;} int isL=0; if(*f=='L'){isL=1;f++;} if(*f=='h'){f++; if(*f=='h')f++;} if(*f=='z'||*f=='j'||*f=='t'){ f++; if(!lng) lng=1; }   /* size_t/intmax_t/ptrdiff_t are 64-bit: they were read as int, so %zd printed the low 32 bits */
 
 		char tmp[64]; int tlen=0; char sign=0; const char *body=tmp;
 		char c=*f;
@@ -263,6 +274,16 @@ int vsnprintf(char *out, size_t n, const char *f, va_list ap){
 		else if(c=='x'||c=='X'){ unsigned long long v= lng? __builtin_va_arg(ap,unsigned long long): __builtin_va_arg(ap,unsigned int); char*e=utoa_p(v,tmp,16,c=='X'); tlen=(int)(e-tmp); }
 		else if(c=='p'){ unsigned long long v=(unsigned long long)__builtin_va_arg(ap,void*); tmp[0]='0';tmp[1]='x'; char*e=utoa_p(v,tmp+2,16,0); tlen=(int)(e-tmp); }
 		else if(c=='c'){ tmp[0]=(char)__builtin_va_arg(ap,int); tlen=1; }
+		else if(c=='s' && lng){   /* %ls: a wide string, written as UTF-8 (it was read as a narrow one, so it stopped after the first character) */
+			const unsigned *ws=__builtin_va_arg(ap,const unsigned*); static const unsigned wnul[]={'(','n','u','l','l',')',0}; if(!ws)ws=wnul;
+			int l=0; for(const unsigned*q=ws;*q;q++){ unsigned u=*q; int k=u<0x80?1:u<0x800?2:u<0x10000?3:4; if(prec>=0&&l+k>prec)break; l+=k; }
+			int pad=width-l; if(!left)while(pad-->0)bput(&b,' ');
+			int o=0; for(const unsigned*q=ws;*q&&o<l;q++){ unsigned u=*q;
+				if(u<0x80){ bput(&b,(char)u); o+=1; }
+				else if(u<0x800){ bput(&b,(char)(0xC0|(u>>6))); bput(&b,(char)(0x80|(u&63))); o+=2; }
+				else if(u<0x10000){ bput(&b,(char)(0xE0|(u>>12))); bput(&b,(char)(0x80|((u>>6)&63))); bput(&b,(char)(0x80|(u&63))); o+=3; }
+				else { bput(&b,(char)(0xF0|((u>>18)&7))); bput(&b,(char)(0x80|((u>>12)&63))); bput(&b,(char)(0x80|((u>>6)&63))); bput(&b,(char)(0x80|(u&63))); o+=4; } }
+			if(left)while(pad-->0)bput(&b,' '); continue; }
 		else if(c=='s'){ const char*s=__builtin_va_arg(ap,const char*); if(!s)s="(null)"; int l=0; while(s[l]&&(prec<0||l<prec))l++; /* pad */ int pad=width-l; if(!left)while(pad-->0)bput(&b,' '); bputs(&b,s,l); if(left)while(pad-->0)bput(&b,' '); continue; }
 		else if(c=='%'){ tmp[0]='%'; tlen=1; }
 		else if((c|0x20)=='f'||(c|0x20)=='e'||(c|0x20)=='g'||(c|0x20)=='a'){
@@ -342,7 +363,7 @@ int vsscanf(const char *s, const char *f, va_list ap){
 		int width=0; while(*f>='0'&&*f<='9'){ width=width*10+(*f-'0'); f++; }
 		/* Record h/hh: they used to be consumed but discarded, so %hd fell through to
 		 * `*(int*)p` — a 4-byte write into the caller's `short` (2-byte OOB). */
-		int lng=0; while(*f=='l'){lng++;f++;} int shrt=0; while(*f=='h'){shrt++;f++;} int isL=0; if(*f=='L'){isL=1;f++;} if(*f=='z'||*f=='j'||*f=='t')f++;
+		int lng=0; while(*f=='l'){lng++;f++;} int shrt=0; while(*f=='h'){shrt++;f++;} int isL=0; if(*f=='L'){isL=1;f++;} if(*f=='z'||*f=='j'||*f=='t'){ f++; if(!lng) lng=1; }
 		char c=*f;
 		if(c!='c' && c!='%') while(isspace((unsigned char)*s)) s++;
 		/* Honor field width: strto* used to run on the WHOLE remaining string, so

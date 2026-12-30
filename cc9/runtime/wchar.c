@@ -141,11 +141,17 @@ int vswprintf(wchar_t*ws,size_t n,const wchar_t*wf,__builtin_va_list ap){
 int swprintf(wchar_t*ws,size_t n,const wchar_t*wf,...){ __builtin_va_list ap; __builtin_va_start(ap,wf); int r=vswprintf(ws,n,wf,ap); __builtin_va_end(ap); return r; }
 int swscanf(const wchar_t*s,const wchar_t*f,...){ (void)s;(void)f; return 0; }
 size_t wcsftime(wchar_t*ws,size_t n,const wchar_t*wf,const void*tm){
-	char nf[128]; size_t i; for(i=0;i+1<sizeof nf&&wf[i];i++)nf[i]=(char)wf[i]; nf[i]=0;
-	char nb[256]; size_t r=strftime(nb,sizeof nb,nf,tm);
-	if(r==0){ if(n)ws[0]=0; return 0; }                  /* strftime overflowed its own buffer */
+	/* sized from the arguments: fixed 128/256-byte buffers cut a long format or
+	 * result short without saying so (CPython's strftime returned 127 chars) */
+	extern void *malloc(size_t); extern void free(void *);
+	size_t fl=0; while(wf[fl]) fl++;
+	char *nf=malloc(fl+1), *nb=malloc(n+1);
+	if(!nf||!nb){ free(nf); free(nb); if(n)ws[0]=0; return 0; }
+	size_t i; for(i=0;i<fl;i++)nf[i]=(char)wf[i]; nf[i]=0;
+	size_t r=strftime(nb,n,nf,tm);                      /* 0: did not fit n chars */
 	for(i=0;i<r&&i+1<n;i++)ws[i]=(wchar_t)(unsigned char)nb[i];
-	if(i<r){ if(n)ws[0]=0; return 0; }                   /* didn't fit ws: C wcsftime returns 0 */
-	if(n)ws[i]=0; return i;
+	free(nf); free(nb);
+	if(r==0||i<r){ if(n)ws[0]=0; return 0; }
+	ws[i]=0; return i;
 }
 size_t wcsftime_l(wchar_t*ws,size_t n,const wchar_t*wf,const void*tm,locale_t l){ (void)l; return wcsftime(ws,n,wf,tm); }

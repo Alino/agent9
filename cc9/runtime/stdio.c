@@ -86,6 +86,8 @@ struct _CC9_FILE {
 	unsigned char *wpos, *wbase, *wend;      /* write window: pending bytes are [wbase,wpos) */
 	unsigned char *buf; size_t buf_size;
 	int lbf;
+	int append;                              /* opened "a": every write goes to the end of the file */
+	int nowr, nord;                          /* opened read-only / write-only: the other direction fails with EBADF, as in musl */
 	struct lk lk;
 	struct _CC9_FILE *next;                  /* open-file list, for fflush(0) */
 };
@@ -160,6 +162,7 @@ static int write_all(FILE *f, const unsigned char *s, size_t n, size_t *done){
  * leaves wpos == 0; fflush/fseek test exactly that to detect the error. */
 static size_t stdio_write(FILE *f, const unsigned char *s, size_t len){
 	size_t d;
+	if(f->append && (f->wpos != f->wbase || len)){ long long r; n9_seek(&r, f->fd, 0, 2); }   /* another stream may have appended since */
 	if(f->wpos != f->wbase && !write_all(f, f->wbase, (size_t)(f->wpos - f->wbase), &d)){
 		f->wpos = f->wbase = f->wend = 0; f->err = 1; return 0;
 	}
@@ -186,7 +189,9 @@ static size_t stdio_read(FILE *f, unsigned char *dest, size_t len){
 	return len;
 }
 
+static void stdio_ebadf(FILE *f){ extern int *__n9_errno(void); f->err = 1; *__n9_errno() = 9; }
 static int toread(FILE *f){   /* musl __toread */
+	if(f->nord){ stdio_ebadf(f); return -1; }
 	if(f->wpos != f->wbase) stdio_write(f, 0, 0);   /* write→read: flush first */
 	f->wpos = f->wbase = f->wend = 0;
 	/* empty, positioned at the far end so ungetc gets the whole buffer as slack */
@@ -194,6 +199,7 @@ static int toread(FILE *f){   /* musl __toread */
 	return f->eof ? -1 : 0;
 }
 static int towrite(FILE *f){   /* musl __towrite */
+	if(f->nowr){ stdio_ebadf(f); return -1; }
 	/* Leaving read mode. musl just drops the read buffer (C11 7.21.5.3p7 makes
 	 * read→write without an intervening seek undefined). We hand the unread
 	 * bytes back to the fd first so the write lands where the reader logically
@@ -431,6 +437,7 @@ FILE *fopen(const char *path, const char *mode){
 	if(mode[0]=='r') omode = plus?2:0;
 	else if(mode[0]=='w'){ omode = plus?2:1; creat=1; trunc=1; }
 	else if(mode[0]=='a'){ omode = plus?2:1; creat=1; append=1; }
+	else { extern int *__n9_errno(void); *__n9_errno() = 22; return 0; }   /* EINVAL, as in musl and glibc */
 	/* C11/C++23 'x': exclusive create — fail if the path already exists. Plan 9
 	 * create() always truncates, so guard with a stat (matches fs.c open O_EXCL). */
 	if(excl){ unsigned char sb[512]; if(n9_stat(path, sb, sizeof sb) >= 0) return 0; }
@@ -454,9 +461,18 @@ FILE *fopen(const char *path, const char *mode){
 	}
 	FILE *f = newfile((int)fd); if(!f){ n9_close((int)fd); return 0; }
 	if(append){ long long r; n9_seek(&r,(int)fd,0,2); }
+	if(!plus){ if(mode[0]=='r') f->nowr = 1; else f->nord = 1; }
+	f->append = append;
 	return f;
 }
-FILE *fdopen(int fd, const char *mode){ (void)mode; return newfile(fd); }
+FILE *fdopen(int fd, const char *mode){
+	int plus = 0;
+	if(!mode || (mode[0]!='r' && mode[0]!='w' && mode[0]!='a')){ extern int *__n9_errno(void); *__n9_errno() = 22; return 0; }
+	for(const char *m=mode; *m; m++) if(*m=='+') plus=1;
+	FILE *f = newfile(fd);
+	if(f && !plus){ if(mode[0]=='r') f->nowr = 1; else f->nord = 1; }
+	return f;
+}
 FILE *freopen(const char *path, const char *mode, FILE *f){
 	if(!f) return 0;
 	fflush(f);
@@ -465,7 +481,7 @@ FILE *freopen(const char *path, const char *mode, FILE *f){
 	/* Adopt nf's fd but keep f's own buffer; nf (and the buffer in its
 	 * allocation) is unlinked and freed. */
 	lock(&ofl_lk); ofl_unlink(nf); unlock(&ofl_lk);
-	f->fd = nf->fd; free(nf);
+	f->fd = nf->fd; f->nowr = nf->nowr; f->nord = nf->nord; f->append = nf->append; free(nf);
 	f->ungot=-1; f->eof=0; f->err=0; f->mem=0; f->mpos=0; f->msize=0;
 	f->rpos=f->rend=0; f->wpos=f->wbase=f->wend=0;
 	return f;
