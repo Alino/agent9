@@ -14,6 +14,7 @@ extern "C" {
 int gettimeofday(struct timeval *, void *);
 int utimes(const char *, const struct timeval *);
 int setitimer(int, const struct itimerval *, struct itimerval *);
+int getitimer(int, struct itimerval *);
 #ifdef __cplusplus
 }
 #endif

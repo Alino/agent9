@@ -27,6 +27,10 @@ def u64(b,o): return struct.unpack_from('<Q', b, o)[0]
 def main():
     elf = open(sys.argv[1], 'rb').read()
     assert elf[:4] == b'\x7fELF' and elf[4] == 2 and elf[5] == 1, 'need LE 64-bit ELF'
+    global S_MAGIC, UTZERO, TEXTVA, DATA_ALIGN
+    if u16(elf, 0x12) == 183:         # EM_AARCH64 -> Plan 9 arm64 (R_MAGIC)
+        S_MAGIC, UTZERO, DATA_ALIGN = 0x8C47, 0x10000, 0x10000
+        TEXTVA = UTZERO + HDRSZ
     e_entry = u64(elf, 0x18)
     e_phoff = u64(elf, 0x20)
     e_phentsize = u16(elf, 0x36)

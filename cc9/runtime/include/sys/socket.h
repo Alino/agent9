@@ -17,6 +17,9 @@ typedef unsigned short sa_family_t;
 #define PF_INET6  AF_INET6
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
+#define SOCK_RAW    3   /* these three name types /net has no protocol for: socket() refuses them */
+#define SOCK_RDM    4
+#define SOCK_SEQPACKET 5
 #define SOCK_CLOEXEC  0x2000   /* == O_CLOEXEC (poll.c fd-flag table) */
 #define SOCK_NONBLOCK 0x1000   /* == O_NONBLOCK */
 #define SOL_SOCKET  1

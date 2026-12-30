@@ -64,11 +64,17 @@ void *__dso_handle = 0;
  * with fresh FP state) calls it from the pthread trampoline. */
 void cc9_fpmask(void)
 {
+#ifdef __aarch64__
+	/* arm64: clear the FPCR trap enables (IOE..IDE), round-to-nearest. */
+	__asm__ volatile("msr fpcr, xzr");
+	return;
+#else
 	unsigned int mxcsr = 0x1F80;    /* all SSE exception masks set, round-nearest */
 	unsigned short cw = 0x037F;     /* x87 control word: all masks, 64-bit precision */
 	__asm__ volatile("fninit");     /* reset x87 to a known-clean state first */
 	__asm__ volatile("ldmxcsr %0" :: "m"(mxcsr));
 	__asm__ volatile("fldcw %0" :: "m"(cw));
+#endif
 }
 
 extern unsigned long __cc9_ksp;
@@ -86,11 +92,23 @@ extern void cc9_notetramp(void);
  * reentry guard means a bad read can't loop. (A stack-overflow fault can't be
  * reported — the kernel can't build the note frame on a blown stack.) */
 static volatile int cc9_in_note;
+volatile int cc9_sigpipe_seen;   /* set on the closed-pipe note; write() turns it into EPIPE */
 /* Reserved stack the note trampoline switches to (see cc9_notetramp in
  * n9syscall.s) so the handler runs even when the interrupted main stack is deep,
  * letting a runaway-recursion note actually be sampled. */
 char cc9_note_stack[1u<<20];
 void *cc9_note_sp = cc9_note_stack + (1u<<20) - 256;
+/* Saved-register slots in the note frame, as indexes into (unsigned long*)framesp.
+ * amd64: Ureg copied at framesp+160; pc slot 38, sp slot 41 (empirical).
+ * arm64: the kernel stores the Ureg pointer at framesp+8 (trap.c:/^notify); in
+ * the Ureg, sp is word 31 and pc word 32. */
+#ifdef __aarch64__
+#define CC9_UREG_PC(fsp) (((unsigned long *)((unsigned long *)(fsp))[1])[32])
+#define CC9_UREG_SP(fsp) (((unsigned long *)((unsigned long *)(fsp))[1])[31])
+#else
+#define CC9_UREG_PC(fsp) (((unsigned long *)(fsp))[38])
+#define CC9_UREG_SP(fsp) (((unsigned long *)(fsp))[41])
+#endif
 int cc9_note_handler(unsigned long framesp)
 {
 #ifdef CC9_FAULT_FILE
@@ -141,52 +159,62 @@ int cc9_note_handler(unsigned long framesp)
 		 * which is why the fault path below reads sp at f[41] — so pc is f[38]. */
 		extern int cc9_prof_sample(unsigned long pc);
 		unsigned long *uf = (unsigned long *)framesp;
-		if (cc9_prof_sample(uf[38]))
+		(void)uf; if (cc9_prof_sample(CC9_UREG_PC(framesp)))
 			return 0;   /* NCONT: profiling owns the alarm; re-armed inside */
-		extern void cc9_run_sigalrm(void);
-		cc9_run_sigalrm();
+		extern int cc9_sig_arrive(int);
+		cc9_sig_arrive(14 /*SIGALRM*/);
 		return 0;   /* NCONT */
 	}
-	/* "interrupt" (DEL key / notepg from a terminal like alacritty9) -> SIGINT;
-	 * "hangup" -> SIGHUP. If a handler is registered, run it and resume; else
-	 * NDFLT (die) — the POSIX default for both. The interrupted syscall returns
-	 * "interrupted", which read/pread retry paths (poll.c) already handle.
+	/* Every other signal note — "interrupt" (DEL key / notepg from a terminal)
+	 * is SIGINT, "hangup" SIGHUP, "term" SIGTERM, "signal <n>" the rest; the
+	 * table is in posix_llvm.c. cc9_sig_arrive applies the thread's mask, runs a
+	 * registered handler, ignores, or exits with the note as status (the POSIX
+	 * default), and we resume (NCONT). The interrupted syscall returns
+	 * "interrupted", which the blocking calls turn into EINTR when a handler ran.
 	 *
-	 * KNOWN LIMITATION: raise(nsig) runs the handler SYNCHRONOUSLY here, before the
+	 * KNOWN LIMITATION: the handler runs SYNCHRONOUSLY here, before the
 	 * `return 0` reaches noted(NCONT). POSIX permits siglongjmp() out of a handler,
 	 * but if this handler longjmps (the canonical REPL Ctrl-C idiom) or throws,
 	 * noted() is never called and Plan 9 leaves notes DISABLED for the proc — so
-	 * SIGINT/alarm/profiler never fire again. Fixing it properly means deferring the
-	 * handler to run on the INTERRUPTED stack after noted(NCONT) (Ureg manipulation
-	 * in the note trampoline, APE-style) — deep, whole-signal-path-risking surgery
-	 * left out of this pass. Handlers that RETURN normally are unaffected. */
+	 * no signal fires again. Fixing it properly means deferring the handler to
+	 * run on the INTERRUPTED stack after noted(NCONT) (Ureg manipulation in the
+	 * note trampoline, APE-style). Handlers that RETURN normally are unaffected. */
 	{
-		extern int raise(int);
+		extern int cc9_sig_arrive(int);
+		extern int cc9_note_sig(const char *);
 		extern int cc9_sig_has_handler(int);
-		int nsig = 0;
-		if (msg[0]=='i'&&msg[1]=='n'&&msg[2]=='t'&&msg[3]=='e'&&msg[4]=='r'&&msg[5]=='r') nsig = 2;   /* SIGINT */
-		else if (msg[0]=='h'&&msg[1]=='a'&&msg[2]=='n'&&msg[3]=='g') nsig = 1;                        /* SIGHUP */
-		else {
-			/* "sys: write on closed pipe" is Plan 9's SIGPIPE. Without this it
-			 * reached the fatal path, so a helper that raced its peer's exit died
-			 * with a console fault line instead of the write returning EPIPE —
-			 * which is what every POSIX program (Ladybird's IPC included) expects
-			 * and already handles. The three POSIX outcomes all fall out of the
-			 * existing table: a real handler runs; SIG_IGN is stored as 1 so
-			 * has_handler is true and raise() is a no-op, leaving NCONT to resume
-			 * with the write reporting an error; SIG_DFL is 0 so we return NDFLT
-			 * and terminate, which is POSIX's default for SIGPIPE.
-			 * Substring match: the note is prefixed "sys: ", so msg[0] is not the
-			 * distinguishing byte the way it is for interrupt/hangup. */
-			for (int i = 0; i < 48 && msg[i]; i++) {
-				if (msg[i]=='c'&&msg[i+1]=='l'&&msg[i+2]=='o'&&msg[i+3]=='s'&&msg[i+4]=='e'
-				 && msg[i+5]=='d'&&msg[i+6]==' '&&msg[i+7]=='p'&&msg[i+8]=='i'&&msg[i+9]=='p'
-				 && msg[i+10]=='e') { nsig = 13; break; }   /* SIGPIPE */
-			}
+		/* the runtime's own "stop waiting" note (cc9_thread_wake): nothing to run */
+		if (msg[0]=='c'&&msg[1]=='c'&&msg[2]=='9'&&msg[3]=='w'&&msg[4]=='a'&&msg[5]=='k'&&msg[6]=='e') return 0;
+		int nsig = cc9_note_sig(msg);
+		/* "kill" is how the runtime ends its own threads (cc9_kill_threads) and
+		 * how SIGKILL reaches a proc: it ends this proc and nothing else, and
+		 * no handler or mask applies. */
+		if (nsig == 9) {                                /* NDFLT */
+			/* ...except that the main proc takes its threads with it: that
+			 * is what SIGKILL of a process means (kill(), posix_llvm.c) */
+			extern int cc9_is_main_thread(void) __attribute__((weak));
+			extern void cc9_kill_threads(void) __attribute__((weak));
+			/* A thread sitting in a read of a /net connection cannot be killed
+			 * under h9 until the read returns, so get those out first, as exit
+			 * does (cc9_net_exit): left behind, it keeps every fd of the dead
+			 * process open, and whoever watches one for the death waits for ever. */
+			extern void cc9_net_exit(void) __attribute__((weak));
+			if (cc9_is_main_thread && cc9_is_main_thread() && cc9_net_exit) cc9_net_exit();
+			if (cc9_is_main_thread && cc9_kill_threads && cc9_is_main_thread()) cc9_kill_threads();
+			return 1;
+		}
+		if (nsig) { cc9_sig_arrive(nsig); return 0; }   /* NCONT */
+		/* "sys: write on closed pipe" is Plan 9's SIGPIPE. A real handler runs;
+		 * SIG_IGN resumes with the write reporting EPIPE; SIG_DFL terminates.
+		 * Substring match: the note is prefixed "sys: ". */
+		for (int i = 0; i < 48 && msg[i]; i++) {
+			if (msg[i]=='c'&&msg[i+1]=='l'&&msg[i+2]=='o'&&msg[i+3]=='s'&&msg[i+4]=='e'
+			 && msg[i+5]=='d'&&msg[i+6]==' '&&msg[i+7]=='p'&&msg[i+8]=='i'&&msg[i+9]=='p'
+			 && msg[i+10]=='e') { nsig = 13; cc9_sigpipe_seen = 1; break; }   /* SIGPIPE */
 		}
 		if (nsig) {
 			if (!cc9_sig_has_handler(nsig)) return 1;   /* NDFLT: die like POSIX default */
-			raise(nsig);
+			cc9_sig_arrive(nsig);
 			return 0;   /* NCONT */
 		}
 	}
@@ -225,6 +253,26 @@ int cc9_note_handler(unsigned long framesp)
 			}
 		}
 	}
+#ifndef CC9_NO_SIGNALS
+	/* A trap the program has a handler for (SIGSEGV, SIGFPE, SIGILL): run it,
+	 * then resume. Python's faulthandler writes its traceback there, puts the
+	 * default action back and returns, so the repeated instruction traps again
+	 * and ends the process below. */
+	if (msg[0]=='s'&&msg[1]=='y'&&msg[2]=='s'&&msg[3]==':'&&msg[4]==' ') {
+		int tsig = 0;
+		if (msg[5]=='t'&&msg[6]=='r'&&msg[7]=='a'&&msg[8]=='p'&&msg[9]==':') {
+			tsig = 11;                                                   /* SIGSEGV: fault read/write */
+			for (int i = 10; i < 60 && msg[i]; i++) {
+				if (msg[i]=='i'&&msg[i+1]=='l'&&msg[i+2]=='l'&&msg[i+3]=='e'&&msg[i+4]=='g') { tsig = 4; break; }   /* illegal instruction */
+				if (msg[i]=='d'&&msg[i+1]=='i'&&msg[i+2]=='v'&&msg[i+3]=='i'&&msg[i+4]=='d') { tsig = 8; break; }   /* divide error */
+			}
+		} else if (msg[5]=='f'&&msg[6]=='p'&&msg[7]==':') tsig = 8;      /* SIGFPE */
+		if (tsig) {
+			extern int cc9_sig_trap(int) __attribute__((weak));
+			if (cc9_sig_trap && cc9_sig_trap(tsig)) return 0;            /* NCONT */
+		}
+	}
+#endif
 	if (cc9_in_note) return 1;     /* reentrant fault: NDFLT (die) */
 	cc9_in_note = 1;
 	/* Name the cause when a fatal fault is actually a thread stack overflow: cc9
@@ -235,7 +283,7 @@ int cc9_note_handler(unsigned long framesp)
 	 * Additive: still proceeds to the generic note dump and dies — just with a
 	 * named cause instead of a mystery pc. */
 	{ extern int cc9_thread_stack_overflowed(unsigned long);
-	  if (cc9_thread_stack_overflowed(((unsigned long *)framesp)[41]))
+	  if (cc9_thread_stack_overflowed(CC9_UREG_SP(framesp)))
 		n9_pwrite(2, "cc9: thread stack overflow\n", 27, -1); }
 	int n = 0; while (n < 200 && msg[n] >= 32 && msg[n] < 127) n++;
 #ifdef CC9_FAULT_FILE
@@ -384,6 +432,7 @@ void __cc9_run(void)
 	STAGE('b');
 #ifndef CC9_NO_NOTE
 	n9_notify((void *)cc9_notetramp);   /* report faults instead of dying silently */
+	{ extern void cc9_set_main_pid(void) __attribute__((weak)); if (cc9_set_main_pid) cc9_set_main_pid(); }   /* getpid() is this proc's pid, in every thread */
 #endif
 	STAGE('c');
 #ifdef CC9_RECURSE_PROBE
@@ -433,7 +482,10 @@ void __cc9_run(void)
 	{ extern void cc9_prof_arm(void); cc9_prof_arm(); }   /* CC9_PROF: start sampling this (main) proc */
 	int rc = main(argc, argv);
 	STAGE('h');
-	cc9_exit_common(rc == 0 ? (char *)0 : (char *)"cc9: nonzero exit");
+	/* Return from main is exit(rc): carry the code in the same "cc9exit=N"
+	 * status exit() uses, so a parent's waitpid sees WEXITSTATUS == rc. (It was
+	 * a fixed "cc9: nonzero exit", which every parent decoded as SIGABRT.) */
+	{ extern const char *cc9_exitstr(int); cc9_exit_common(cc9_exitstr(rc)); }
 }
 
 /* Shared process-exit epilogue — the ONLY correct way off the process.
@@ -445,6 +497,7 @@ void __cc9_run(void)
 void
 cc9_exit_common(const char *status)
 {
+	{ extern void cc9_fmap_flush_all(void) __attribute__((weak)); if(cc9_fmap_flush_all) cc9_fmap_flush_all(); }   /* writable file mappings go back to their files */
 	/* Concurrent/recursive exit guard: two threads calling exit() at once both used
 	 * to drain the LIFO + fini_array (handlers run twice, dtors double-execute), and
 	 * exit() from INSIDE a fini handler re-entered and restarted the loop. Let only
@@ -512,6 +565,7 @@ cc9_exit_common(const char *status)
 	 * them first silently drops output the caller was told had been written. */
 	{ extern void cc9_poll_flush_all(void) __attribute__((weak)); if (cc9_poll_flush_all) cc9_poll_flush_all(); }
 	if (extrace) { extern long n9_pwrite(int, const void *, long, long long); n9_pwrite(2, "flush done\n", 11, -1); }
+	{ extern void cc9_net_exit(void) __attribute__((weak)); if (cc9_net_exit) cc9_net_exit(); }   /* threads stuck in /net */
 	{ extern void cc9_kill_threads(void) __attribute__((weak)); if (cc9_kill_threads) cc9_kill_threads(); }
 	if (extrace) { extern long n9_pwrite(int, const void *, long, long long); n9_pwrite(2, "kill done\n", 10, -1); }
 	n9_exits(status);
@@ -578,6 +632,28 @@ unsigned long long cc9_tos_cyclefreq(void){ Cc9Tos *t = __cc9_tos; return t ? t-
 #ifdef CC9_STAGE_MARK
 char cc9_Ymsg[] = "<STG:Y>";   /* written by _start before any stack switch (raw syscall) */
 #endif
+#ifdef __aarch64__
+/* arm64 entry: R0 = _tos, SP -> argc, argv[] (trap.c:/^execregs). */
+__attribute__((naked, used)) void _start(void)
+{
+	__asm__ volatile(
+		"adrp x9, __cc9_tos\n\t"
+		"str x0, [x9, :lo12:__cc9_tos]\n\t"
+		"mov x10, sp\n\t"
+		"adrp x9, __cc9_ksp\n\t"
+		"str x10, [x9, :lo12:__cc9_ksp]\n\t"
+		"adrp x9, __cc9_main_stack\n\t"
+		"add x9, x9, :lo12:__cc9_main_stack\n\t"
+		"mov x10, #" CC9_STR(CC9_STACK_BYTES) "\n\t"
+		"add x9, x9, x10\n\t"
+		"and x9, x9, #-16\n\t"
+		"mov sp, x9\n\t"
+		"mov x29, #0\n\t"
+		"mov x30, #0\n\t"
+		"bl __cc9_run\n\t"
+		"1: b 1b");
+}
+#else
 __attribute__((naked, used)) void _start(void)
 {
 	__asm__ volatile(
@@ -606,6 +682,8 @@ __attribute__((naked, used)) void _start(void)
 		 * privileged HLT if it somehow does. */
 		"1: jmp 1b");
 }
+
+#endif
 
 /* ---- CC9_PROF=<path>: sampling profiler ------------------------------------
  * Set CC9_PROF and every thread arms a periodic alarm (CC9_PROF_MS, default 5ms);

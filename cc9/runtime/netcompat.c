@@ -10,6 +10,8 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
 
 extern int sprintf(char *, const char *, ...);
 extern int snprintf(char *, unsigned long, const char *, ...);
@@ -82,6 +84,7 @@ int inet_pton(int af, const char *s, void *dst) {
 				                               ((unsigned char *)&a4.s_addr)[1]);
 				grp[ngrp++] = (unsigned short)(((unsigned char *)&a4.s_addr)[2] << 8 |
 				                               ((unsigned char *)&a4.s_addr)[3]);
+				while (*s) s++;                 /* the tail is the rest of the string (this used to stop at its first dot, so every such address was refused) */
 				break;
 			}
 			grp[ngrp++] = (unsigned short)v;
@@ -199,8 +202,130 @@ struct hostent *gethostbyname(const char *n) {
 /* gethostbyaddr: reverse (PTR) lookup needs a /net/dns round-trip that isn't wired,
  * and getnameinfo only reformats the numeric address — nothing honest to return, so
  * kept failing rather than handing back a fake name. */
-struct hostent *gethostbyaddr(const void *a, socklen_t l, int t) { (void)a; (void)l; (void)t; h_errno = NO_RECOVERY; return 0; }
-struct servent *getservbyname(const char *n, const char *p) { (void)n; (void)p; return 0; }
-struct servent *getservbyport(int p, const char *pr) { (void)p; (void)pr; return 0; }
+/* (Now answered from the network database, as far as it goes: an address that
+ * has an entry in /lib/ndb/local gets that entry's name, and loopback is
+ * "localhost". There is still no PTR query.)
+ *
+ * ---- /lib/ndb: services (common) and this network's systems (local) ----
+ * An entry is a line of attr=value pairs, continued by indented lines. */
+extern long n9_open(const char *, int);
+extern long n9_pread(int, void *, long, long long);
+extern long n9_close(int);
+static char *ndb_slurp(const char *path) {
+	long fd = n9_open(path, 0);
+	if (fd < 0) return 0;
+	unsigned long cap = 65536, len = 0;
+	char *b = malloc(cap + 1);
+	while (b) {
+		long r = n9_pread((int)fd, b + len, (long)(cap - len), (long long)len);
+		if (r <= 0) break;
+		len += (unsigned long)r;
+		if (len == cap) { char *nb = malloc(cap * 2 + 1); if (!nb) break; memcpy(nb, b, len); free(b); b = nb; cap *= 2; }
+	}
+	n9_close((int)fd);
+	if (b) b[len] = 0;
+	return b;
+}
+/* The value of attr in the entry at e (which ends at the next line that does
+ * not start with white space), copied to out; 0 if it has none. */
+static int ndb_attr(const char *e, const char *attr, char *out, int outsz) {
+	unsigned long al = strlen(attr);
+	const char *p = e;
+	for (;;) {
+		while (*p == ' ' || *p == '\t') p++;
+		while (*p && *p != '\n') {
+			const char *tok = p;
+			while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+			if ((unsigned long)(p - tok) > al && !strncmp(tok, attr, al) && tok[al] == '=') {
+				int n = (int)(p - tok - al - 1);
+				if (n >= outsz) n = outsz - 1;
+				memcpy(out, tok + al + 1, (unsigned long)n); out[n] = 0;
+				return 1;
+			}
+			while (*p == ' ' || *p == '\t') p++;
+		}
+		if (*p != '\n' || (p[1] != ' ' && p[1] != '\t')) return 0;
+		p++;
+	}
+}
+static const char *ndb_next(const char *e) {
+	for (;;) {
+		while (*e && *e != '\n') e++;
+		if (!*e) return 0;
+		e++;
+		if (*e != ' ' && *e != '\t') return *e ? e : 0;
+	}
+}
+struct hostent *gethostbyaddr(const void *a, socklen_t l, int t) {
+	static struct hostent he;
+	static char namebuf[256];
+	static unsigned char addr[16];
+	static char *addr_list[2];
+	static char *aliases[1];
+	char txt[64], val[256];
+	if (!a || !((t == AF_INET && l >= 4) || (t == AF_INET6 && l >= 16)) || !inet_ntop(t, a, txt, sizeof txt)) { h_errno = NO_RECOVERY; return 0; }
+	namebuf[0] = 0;
+	char *db = ndb_slurp("/lib/ndb/local");
+	for (const char *e = db; e && !namebuf[0]; e = ndb_next(e)) {
+		if (*e == '#' || !ndb_attr(e, "ip", val, sizeof val) || strcmp(val, txt) != 0) continue;
+		if (ndb_attr(e, "dom", val, sizeof val) || ndb_attr(e, "sys", val, sizeof val)) snprintf(namebuf, sizeof namebuf, "%s", val);
+	}
+	free(db);
+	if (!namebuf[0]) {
+		static const unsigned char lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+		if ((t == AF_INET && ((const unsigned char *)a)[0] == 127) || (t == AF_INET6 && !memcmp(a, lo6, 16))) snprintf(namebuf, sizeof namebuf, "localhost");
+		else { h_errno = HOST_NOT_FOUND; return 0; }
+	}
+	int n = t == AF_INET ? 4 : 16;
+	memcpy(addr, a, (unsigned long)n);
+	aliases[0] = 0; addr_list[0] = (char *)addr; addr_list[1] = 0;
+	he.h_name = namebuf; he.h_aliases = aliases; he.h_addrtype = t; he.h_length = n; he.h_addr_list = addr_list;
+	return &he;
+}
+/* Services, from /lib/ndb/common: "tcp=http port=80". By name (port < 0) or by
+ * port (name null); the name found goes to out. Returns the port, or -1. */
+static int ndb_serv(const char *proto, const char *name, int port, char *out, int outsz) {
+	char val[64], pv[16];
+	int found = -1;
+	char *db = ndb_slurp("/lib/ndb/common");
+	for (const char *e = db; e && found < 0; e = ndb_next(e)) {
+		if (*e == '#' || !ndb_attr(e, proto, val, sizeof val) || !ndb_attr(e, "port", pv, sizeof pv)) continue;
+		int pn = atoi(pv);
+		if (name ? strcmp(val, name) == 0 : pn == port) { found = pn; snprintf(out, (unsigned long)outsz, "%s", val); }
+	}
+	free(db);
+	return found;
+}
+static struct servent *serv_fill(const char *name, int port, const char *proto) {
+	static struct servent se;
+	static char nbuf[64], pbuf[8];
+	static char *aliases[1];
+	snprintf(nbuf, sizeof nbuf, "%s", name);
+	snprintf(pbuf, sizeof pbuf, "%s", proto);
+	aliases[0] = 0;
+	se.s_name = nbuf; se.s_aliases = aliases; se.s_port = htons((unsigned short)port); se.s_proto = pbuf;
+	return &se;
+}
+struct servent *getservbyname(const char *n, const char *p) {
+	static const char *both[] = { "tcp", "udp", 0 };
+	char nm[64];
+	if (!n) return 0;
+	for (int i = 0; both[i]; i++) {
+		if (p && strcmp(p, both[i]) != 0) continue;
+		int port = ndb_serv(both[i], n, -1, nm, sizeof nm);
+		if (port >= 0) return serv_fill(nm, port, both[i]);
+	}
+	return 0;
+}
+struct servent *getservbyport(int p, const char *pr) {
+	static const char *both[] = { "tcp", "udp", 0 };
+	char nm[64];
+	int port = ntohs((unsigned short)p);
+	for (int i = 0; both[i]; i++) {
+		if (pr && strcmp(pr, both[i]) != 0) continue;
+		if (ndb_serv(both[i], 0, port, nm, sizeof nm) >= 0) return serv_fill(nm, port, both[i]);
+	}
+	return 0;
+}
 
 /* sendto/recvfrom are real in net9.c */

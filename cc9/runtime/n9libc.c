@@ -142,6 +142,16 @@ static void munlock(void){
 	if(__sync_fetch_and_add(&malloc_waiters, 0) > 0)
 		n9_semrelease(&malloc_lock, 1);   /* only pay the syscall if someone waits */
 }
+/* fork(): the child is a copy-on-write copy of a process whose other threads do
+ * not exist in it. A lock one of them held at the instant of rfork stays held
+ * in the child for ever, and the heap it guarded may be half-updated. So fork()
+ * takes the heap lock first (phase 0) and drops it on both sides (1 = parent,
+ * 2 = child, which also forgets the parent's waiters). */
+void cc9_malloc_fork(int phase){
+	if(phase == 0) mlock();
+	else if(phase == 1) munlock();
+	else { malloc_waiters = 0; malloc_lock = 0; __sync_lock_release(&malloc_held); }
+}
 #ifdef CC9_RECURSE_PROBE
 /* DEBUG: malloc is THE allocator (clang's libc++ operator new calls it). If hit
  * with the stack already deep (runaway recursion), walk our frame chain and dump
@@ -490,6 +500,11 @@ void __assert_rtn(const char *fn,const char *f,int line,const char *e){ (void)fn
 const char *cc9_exitstr(int code){
 	if(code==0) return 0;
 	static char buf[24]; const char *tag="cc9exit=";
+	/* An ordinary code, 1..255, goes as the bare number, which is what rc and
+	 * APE put there and what both read back: with the tag, a shell that ran a
+	 * cc9 program saw exit status 1 whatever the code was. (waitpid here reads
+	 * either form.) The tag stays for the codes a bare number cannot carry. */
+	if(code > 0 && code < 256) tag = "";
 	int k=0; while(tag[k]){ buf[k]=tag[k]; k++; }
 	unsigned v = code<0 ? (unsigned)(-code) : (unsigned)code;
 	if(code<0) buf[k++]='-';
@@ -516,7 +531,10 @@ static n9_sigh n9_sigtab[32];
  * handler misreports SIG_DFL and silently deregisters it. */
 extern n9_sigh cc9_signal_install(int, n9_sigh);
 n9_sigh signal(int s, n9_sigh h){ return cc9_signal_install(s, h); }
-int raise(int s){ if(s<0||s>=32) return -1; n9_sigh h=n9_sigtab[s]; if(h&&h!=(n9_sigh)1) h(s); return 0; }
+/* raise() is a signal arriving in the calling thread: mask, action and default
+ * are applied by cc9_sig_arrive (posix_llvm.c) */
+extern int cc9_sig_arrive(int);
+int raise(int s){ return cc9_sig_arrive(s); }
 /* register a handler (used by sigaction in posix_llvm.c, which can't see the
  * static table) */
 void cc9_set_sigh(int s, n9_sigh h){ if(s>=0&&s<32) n9_sigtab[s]=h; }
@@ -526,7 +544,7 @@ int cc9_sig_has_handler(int s){ return s>=0 && s<32 && n9_sigtab[s] != 0; }
 /* run the SIGALRM (14) handler from the note handler when a Plan 9 "alarm" note
  * fires (setitimer/alarm). Called in note context; the conformance use is an
  * empty handler, but a real one runs here as the closest signal analogue. */
-void cc9_run_sigalrm(void){ n9_sigh h=n9_sigtab[14]; if(h&&h!=(n9_sigh)1&&h!=(n9_sigh)-1) h(14); }
+void cc9_run_sigalrm(void){ cc9_sig_arrive(14); }
 /* __atomic_is_lock_free(size, ptr): native scalar widths (<=16B) are lock-free
  * on amd64. Builtin name, so define via an __asm__ label (see __atomic_* below). */
 int cc9_atomic_is_lock_free(size_t n, const volatile void *p) __asm__("__atomic_is_lock_free");
@@ -621,6 +639,23 @@ char *strerror(int e){
 	case 107: m="Transport endpoint is not connected"; break;
 	case 110: m="Connection timed out"; break;     case 111: m="Connection refused"; break;
 	case 113: m="No route to host"; break;         case 115: m="Operation now in progress"; break;
+	case 6: m="No such device or address"; break;  case 7: m="Argument list too long"; break;
+	case 8: m="Exec format error"; break;          case 10: m="No child processes"; break;
+	case 23: m="Too many open files in system"; break;
+	case 26: m="Text file busy"; break;            case 27: m="File too large"; break;
+	case 29: m="Illegal seek"; break;              case 30: m="Read-only file system"; break;
+	case 31: m="Too many links"; break;            case 33: m="Numerical argument out of domain"; break;
+	case 35: m="Resource deadlock avoided"; break; case 37: m="No locks available"; break;
+	case 75: m="Value too large for defined data type"; break;
+	case 84: m="Invalid or incomplete multibyte or wide character"; break;
+	case 91: m="Protocol wrong type for socket"; break;
+	case 92: m="Protocol not available"; break;
+	case 99: m="Cannot assign requested address"; break;
+	case 100: m="Network is down"; break;          case 101: m="Network is unreachable"; break;
+	case 103: m="Software caused connection abort"; break;
+	case 105: m="No buffer space available"; break; case 108: m="Cannot send after transport endpoint shutdown"; break;
+	case 112: m="Host is down"; break;             case 114: m="Operation already in progress"; break;
+	case 125: m="Operation canceled"; break;
 	}
 	/* Return the literal directly: it outlives any caller, needs no copy, and —
 	 * unlike the shared `buf` — cannot be torn by another thread calling strerror
@@ -653,7 +688,14 @@ static char dot[] = ".";
 static char empty[] = "";
 static struct lconv n9_lconv = { dot, empty, empty, {empty,empty,empty,empty,empty,empty,empty} };
 struct lconv *localeconv(void){ return &n9_lconv; }
-char *setlocale(int c, const char *l){ (void)c; (void)l; return (char*)"C"; }
+/* There is one locale, "C" (also asked for as "POSIX" or "", the default). Any
+ * other name is refused: this used to answer "C" to every request, so a caller
+ * believed it had been given fr_FR and went on to expect its formats. */
+char *setlocale(int c, const char *l){
+	if(c < 0 || c > 6 /*LC_ALL*/) return 0;   /* no such category */
+	if(!l || !*l || !strcmp(l,"C") || !strcmp(l,"POSIX")) return (char*)"C";
+	return 0;
+}
 /* minimal strftime for the time_put facet (common specifiers, C locale). */
 struct n9_tm { int tm_sec,tm_min,tm_hour,tm_mday,tm_mon,tm_year,tm_wday,tm_yday,tm_isdst; };
 static const char *n9_wday[]={"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
@@ -673,15 +715,36 @@ static int n9_isoweek(const struct n9_tm *t, int *isoyear){
 }
 size_t strftime(char *s, size_t max, const char *f, const struct n9_tm *t){
 	char *o=s, *end=s+max;
-	#define PUT(c) do{ if(o<end-1)*o++=(c); }while(0)
+	int over=0;   /* C: when the result does not fit, return 0 (callers grow the buffer and retry) */
+	#define PUT(c) do{ if(o<end-1)*o++=(c); else over=1; }while(0)
 	#define PUTS(str) do{ const char*p=(str); while(*p)PUT(*p++); }while(0)
 	#define PUT2(n) do{ PUT('0'+((n)/10)%10); PUT('0'+(n)%10); }while(0)
 	for(; *f; f++){
 		if(*f!='%'){ PUT(*f); continue; }
 		f++;
+		{	/* glibc/musl flags and field width: %4Y, %_d, %-m, %^a, %010S */
+			int flag=0, width=-1; const char *g=f;
+			while(*g=='_'||*g=='-'||*g=='0'||*g=='+'||*g=='^'||*g=='#') flag=*g++;
+			if(*g>='0'&&*g<='9'){ width=0; while(*g>='0'&&*g<='9'){ if(width<4096) width=width*10+(*g-'0'); g++; } }
+			if(flag||width>=0){
+				if(*g=='E'||*g=='O') g++;
+				if(!*g){ PUT('%'); break; }
+				char spec[3]={'%',*g,0}, b[80]; long l=(long)strftime(b,sizeof b,spec,t);
+				const char *bp=b; int numeric=0;   /* not `p`: PUTS declares its own */
+				for(const char *q="CdeGgHIjmMSuUVwWyY"; *q; q++) if(*q==*g) numeric=1;
+				long l0=l;
+				if(numeric && (flag=='-'||flag=='_')) while((*bp=='0'||*bp==' ')&&bp[1]){ bp++; l--; }
+				if(flag=='^'||flag=='#') for(char *q=b; *q; q++) if(*q>='a'&&*q<='z') *q-=32;
+				char pad = flag=='-' ? 0 : flag=='_' ? ' ' : (numeric||flag=='0') ? '0' : ' ';
+				if(flag=='_'&&width<0) width=(int)l0;
+				if(pad) for(long k=l;k<width;k++) PUT(pad);
+				PUTS(bp);
+				f=g; continue;
+			}
+		}
 		if(*f=='E'||*f=='O') f++;   /* C locale: alt-format modifiers are no-ops */
 		switch(*f){
-		case 'Y':{ int y=t->tm_year+1900; char b[8]; int i=0; if(y==0)b[i++]='0'; while(y){b[i++]='0'+y%10;y/=10;} while(i)PUT(b[--i]); }break;
+		case 'Y':{ int y=t->tm_year+1900; char b[12]; int i=0; if(y<0){PUT('-');y=-y;} if(y==0)b[i++]='0'; while(y){b[i++]='0'+y%10;y/=10;} while(i)PUT(b[--i]); }break;
 		case 'C': PUT2((t->tm_year+1900)/100); break;
 		case 'D': case 'x':{ char b[16]; strftime(b,sizeof b,"%m/%d/%y",t); PUTS(b); }break;
 		case 'F':{ char b[16]; strftime(b,sizeof b,"%Y-%m-%d",t); PUTS(b); }break;
@@ -710,6 +773,9 @@ size_t strftime(char *s, size_t max, const char *f, const struct n9_tm *t){
 		case 'b': case 'h': if((unsigned)t->tm_mon<12){ const char*m=n9_mon[t->tm_mon]; PUT(m[0]);PUT(m[1]);PUT(m[2]); } break;
 		case 'B': if((unsigned)t->tm_mon<12) PUTS(n9_mon[t->tm_mon]); break;
 		case 'w': PUT('0'+t->tm_wday); break;
+		/* the runtime keeps no time zone: local time is UTC, and says so */
+		case 'Z':{ extern const char *cc9_tz_name(int); PUTS(cc9_tz_name(t->tm_isdst)); }break;
+		case 'z':{ extern long cc9_tz_offset(int); long zo=cc9_tz_offset(t->tm_isdst); if(zo<0){PUT('-');zo=-zo;}else PUT('+'); PUT2((int)(zo/3600)); PUT2((int)(zo/60%60)); }break;
 		case 'n': PUT('\n'); break;
 		case 't': PUT('\t'); break;
 		case '%': PUT('%'); break;
@@ -721,6 +787,7 @@ size_t strftime(char *s, size_t max, const char *f, const struct n9_tm *t){
 	#undef PUTS
 	#undef PUT2
 	if(max) *o=0;
+	if(over) return 0;
 	return (size_t)(o-s);
 }
 
@@ -1030,12 +1097,43 @@ static int n9_bintime_fd = -1;
  * two can open concurrently; the loser closes its own rather than leak it. */
 static int n9_bintime_open(void){
 	int fd = (int)n9_open("/dev/bintime", 0 /*OREAD*/);
+	/* Keep this cached fd off 0-2: in a program started with a standard stream
+	 * closed, the open above takes that number, and the program then finds a
+	 * readable "stdin" where it should find none. */
+	{
+		extern long n9_dup(int, int);
+		int low[3], k = 0;
+		while(fd >= 0 && fd < 3 && k < 3){ low[k++] = fd; fd = (int)n9_dup(fd, -1); }
+		while(k > 0) n9_close(low[--k]);
+	}
 	if(fd < 0) return -1;
 	if(__sync_val_compare_and_swap(&n9_bintime_fd, -1, fd) != -1){
 		n9_close(fd);
 		return n9_bintime_fd;
 	}
 	return fd;
+}
+/* The cached fd is the runtime's own, not the program's. It cannot be put out
+ * of the way at a high number (9front's dup refuses one far past the table,
+ * and warns on stderr as a table grows), so the POSIX layer hides it instead:
+ * fstat, close and fcntl on that number say EBADF, as for any descriptor the
+ * program never opened, and dup2 onto it moves the cache aside first. Without
+ * this a child that lists its descriptors saw one it was never given, and a
+ * dup2 onto the number left the clock reading the program's file. */
+int cc9_private_fd(int fd){ return fd >= 0 && fd == n9_bintime_fd; }
+void cc9_private_fd_vacate(int fd){
+	extern long n9_dup(int, int);
+	if(fd < 0 || fd != n9_bintime_fd) return;
+	int nfd = (int)n9_dup(fd, -1);
+	if(nfd < 0){ __sync_val_compare_and_swap(&n9_bintime_fd, fd, -1); n9_close(fd); return; }   /* reopened on demand */
+	if(__sync_val_compare_and_swap(&n9_bintime_fd, fd, nfd) != fd){ n9_close(nfd); return; }
+	n9_close(fd);
+}
+/* execve: the next program opens its own; left open, it would inherit this
+ * one as a descriptor nobody there knows about. */
+void cc9_private_fd_drop(void){
+	int fd = n9_bintime_fd;
+	if(fd >= 0 && __sync_val_compare_and_swap(&n9_bintime_fd, fd, -1) == fd) n9_close(fd);
 }
 static unsigned long long n9_nsec(void){
 	unsigned char b[8];

@@ -1,4 +1,8 @@
 // Plan 9 amd64 syscall thunks. Marshal System V register args (what clang
+// The eight thunks named n9raw_* (open, create, stat, remove, chdir, wstat, exec,
+// semacquire) are the bare system calls. The runtime's n9_* versions of them are
+// C wrappers in runtime/n9wrap.c (path-length check, process-wide working
+// directory, semacquire retried across notes), shared with the arm64 thunks.
 // emits) into the Plan 9 ABI: args on the stack at rsp+8.., number in rbp,
 // SYSCALL. Return value comes back in rax (matches SysV return reg).
 //
@@ -72,8 +76,8 @@ n9_brk:
 	ret
 
 // long n9_open(const char *name, int mode)   OPEN=14. SysV: rdi=name, esi=mode.
-	.globl n9_open
-n9_open:
+	.globl n9raw_open
+n9raw_open:
 	SAVE_CALLEE
 	subq	$32, %rsp
 	movq	%rdi, 8(%rsp)      // name @ rsp+8
@@ -113,8 +117,8 @@ n9_close:
 	ret
 
 // long n9_create(const char *name, int omode, unsigned long perm)  CREATE=22.
-	.globl n9_create
-n9_create:
+	.globl n9raw_create
+n9raw_create:
 	SAVE_CALLEE
 	subq	$32, %rsp
 	movq	%rdi, 8(%rsp)      // name
@@ -142,8 +146,8 @@ n9_seek:
 	ret
 
 // long n9_stat(const char *name, unsigned char *edir, int nedir)  STAT=42.
-	.globl n9_stat
-n9_stat:
+	.globl n9raw_stat
+n9raw_stat:
 	SAVE_CALLEE
 	subq	$32, %rsp
 	movq	%rdi, 8(%rsp)
@@ -170,8 +174,8 @@ n9_fstat:
 	ret
 
 // long n9_remove(const char *name)  REMOVE=25.
-	.globl n9_remove
-n9_remove:
+	.globl n9raw_remove
+n9raw_remove:
 	SAVE_CALLEE
 	subq	$16, %rsp
 	movq	%rdi, 8(%rsp)
@@ -182,8 +186,8 @@ n9_remove:
 	ret
 
 // long n9_chdir(const char *path)  CHDIR=3.
-	.globl n9_chdir
-n9_chdir:
+	.globl n9raw_chdir
+n9raw_chdir:
 	SAVE_CALLEE
 	subq	$16, %rsp
 	movq	%rdi, 8(%rsp)
@@ -194,8 +198,8 @@ n9_chdir:
 	ret
 
 // long n9_wstat(const char *name, unsigned char *edir, int nedir)  WSTAT=44.
-	.globl n9_wstat
-n9_wstat:
+	.globl n9raw_wstat
+n9raw_wstat:
 	SAVE_CALLEE
 	subq	$32, %rsp
 	movq	%rdi, 8(%rsp)
@@ -248,8 +252,8 @@ n9_sleep:
 	ret
 
 // int n9_semacquire(int *addr, int block)   SEMACQUIRE=37
-	.globl n9_semacquire
-n9_semacquire:
+	.globl n9raw_semacquire
+n9raw_semacquire:
 	SAVE_CALLEE
 	subq	$24, %rsp
 	movq	%rdi, 8(%rsp)      // addr
@@ -469,8 +473,8 @@ n9_rfork:
 
 // long n9_exec(char *name, char **argv)   EXEC=7. Replaces the process image;
 // returns only on failure.
-	.globl n9_exec
-n9_exec:
+	.globl n9raw_exec
+n9raw_exec:
 	SAVE_CALLEE
 	subq	$32, %rsp
 	movq	%rdi, 8(%rsp)      // name

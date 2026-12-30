@@ -94,6 +94,15 @@ int sigfillset(sigset_t *);
 int sigaddset(sigset_t *, int);
 int sigdelset(sigset_t *, int);
 int sigismember(const sigset_t *, int);
+int sigpending(sigset_t *);
+int sigsuspend(const sigset_t *);
+int sigwait(const sigset_t *, int *);
+int sigwaitinfo(const sigset_t *, siginfo_t *);
+struct timespec;
+int sigtimedwait(const sigset_t *, siginfo_t *, const struct timespec *);
+int siginterrupt(int, int);
+int pthread_kill(unsigned long, int);
+int pthread_sigmask(int, const sigset_t *, sigset_t *);
 #ifdef __cplusplus
 }
 #endif

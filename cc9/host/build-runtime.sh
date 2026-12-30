@@ -51,6 +51,7 @@ INSTR="${CC9_INSTRUMENT:+-finstrument-functions}"
 # of those wrappers inline or attribute-pure, or enabling LTO.
 OPT="${CC9_OPT:--O2}"
 "$LLVM/clang" "${base[@]}" $INSTR -isystem "$INC" $OPT -fno-builtin -c "$CC9/runtime/n9libc.c" -o "$O/n9libc.o"
+"$LLVM/clang" "${base[@]}" $INSTR -isystem "$INC" $OPT -fno-builtin -c "$CC9/runtime/n9wrap.c" -o "$O/n9wrap.o"  # n9_open & co. over the n9raw_* thunks
 "$LLVM/clang" "${base[@]}" $INSTR -isystem "$INC" -fno-builtin -c "$CC9/runtime/posix_llvm.c" -o "$O/posix_llvm.o"  # POSIX surface LLVM's Unix .inc needs
 "$LLVM/clang" "${base[@]}" $INSTR -isystem "$INC" -O2 -c "$CC9/runtime/complex_builtins.c" -o "$O/complex_builtins.o"
 "$LLVM/clang" "${base[@]}" $INSTR -isystem "$INC" $OPT -fno-builtin -c "$CC9/runtime/xlocale.c" -o "$O/xlocale.o"
