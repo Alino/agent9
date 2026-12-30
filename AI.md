@@ -69,9 +69,9 @@ The scripts' paths were rewritten to find things inside this tree or through `CC
 - `printf.c`, `stdio.c`, `wchar.c`, `fenv.c`, `shm9.c` and six headers (~120 added): `%zd` as 64 bits, `strftime` overflow, arm64 floating-point environment.
 - `cc9/host/elf2aout.py` (4 added): arm64 a.out output. (`python9/port/cc9/config.c`, 8 lines added in the same work, is on `py314-port`.)
 
-The arm64 pieces that aren't in this tree (system-call stubs, `setjmp`, the linker script, and the CPython 3.14 build script) were written in the same work and aren't committed here.
+The other arm64 pieces written in the same work were not in that commit and were added later: the system-call stubs, `setjmp` and the linker script are in `cc9/arm64/` (the entry above), and the CPython 3.14 build script is on `py314-port`.
 
-**How it was checked.** Built for Plan 9 arm64 only, with host clang, and run under hyper9 on a Mac's hypervisor. CPython 3.14.11's regression suite on the resulting interpreter: 406 test files pass and 25 fail (run 21 of the work). The last two changes (`isatty` for a duplicated console, `tcgetattr`'s control characters) were checked by typing into the REPL through a pseudo-terminal, and the suite wasn't rerun after them. **Not built or run: the amd64 build upstream ships, the C++ runtime, and anything on real 9front.** These files are shared with those builds, so that's the open risk in this change.
+**How it was checked.** Built for Plan 9 arm64 only, with host clang, and run under hyper9 on a Mac's hypervisor. CPython 3.14.11's regression suite on the resulting interpreter: 406 test files pass and 25 fail (run 21 of the work). The last two changes (`isatty` for a duplicated console, `tcgetattr`'s control characters) were checked by typing into the REPL through a pseudo-terminal, and the suite wasn't rerun after them. **Not built or run at the time: the amd64 build upstream ships, the C++ runtime, and anything on real 9front.** These files are shared with those builds, and the amd64 build did turn out not to link (the entries above, where amd64 and the C++ runtime were then built and run). Real 9front is still untried.
 
 **Defects in the AI's work, and how each was caught.**
 
