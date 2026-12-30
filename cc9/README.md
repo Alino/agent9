@@ -239,6 +239,13 @@ Configuration is via environment variables: `CC9_LLVM` (brew llvm `bin`),
 `CC9_LLD` (ld.lld), `CC9_LIBCXX` (from-source libc++ headers), `CC9_LLVMSRC`
 (llvm-project tree).
 
+**Building on Linux.** The scripts were written on macOS. On Linux, clang
+searches `/usr/include` even for a bare-metal target, and the build stops in
+glibc's headers. `host/mkwrap.sh LLVM_BIN_DIR WRAP_DIR` makes a directory of
+the same tools in which `clang` and `clang++` add `-nostdlibinc`; set
+`CC9_LLVM` to it. `host/regen-libcxx.sh` uses `make` where there is no
+`ninja`. Checked with the LLVM 22.1.8 release binaries on Ubuntu.
+
 ## Limitations
 
 - **Static a.out only** — no dynamic linking, by design on Plan 9.
