@@ -1,0 +1,10 @@
+#!/bin/bash
+# cc9a out src.c... : compile + link a C program for Plan 9 arm64 with the cc9 runtime.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"; CC9="$HERE/.."; OUT="${CC9A_OUT:-$HERE/out}"
+LLVM="${CC9_LLVM:-/opt/homebrew/opt/llvm/bin}"; LLD="${CC9_LLD:-/opt/homebrew/bin/zig ld.lld}"
+out="$1"; shift
+objs=()
+for s in "$@"; do o="$out.$(basename "$s").o"; "$LLVM/clang" --target=aarch64-unknown-none -Xclang -mlong-double-64 -fsigned-char -ffp-contract=off -nostdlib -O2 -fno-pic -femulated-tls -mno-outline-atomics -funwind-tables -D__plan9__ -isystem "$CC9/runtime/include" ${CFLAGS:-} -c "$s" -o "$o"; objs+=("$o"); done
+$LLD -o "$out.elf" "${objs[@]}" --start-group "$OUT/libcc9c.a" ${LIBS:-} --end-group -T "$HERE/plan9_arm64.ld" -static -nostdlib
+python3 "$CC9/host/elf2aout.py" "$out.elf" "$out"
