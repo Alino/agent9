@@ -72,10 +72,24 @@ extern void *memcpy(void *, const void *, unsigned long);
 #define PFD_WBUF 65536u
 static unsigned pfd_buf = 65536;        /* initial read-ring size */
 static unsigned pfd_max = 65536;        /* growth ceiling; CC9_POLL_RING raises it */
+/* Whether a pipe's reader thread reads ahead of the program, filling the ring
+ * as fast as the writer writes. Reading ahead is what lets a writer hand over a
+ * large transfer while the reader is busy, and it is wrong for a pipe that
+ * another process also reads: what this process's thread took, the other never
+ * sees. The runtime cannot tell which pipes are shared (a pipe that was open
+ * across a fork may or may not still be open in the child), so it is the
+ * program's choice: off by default, on for a program run with CC9_POLL_RING
+ * (which is how the large-transfer case is set up) or CC9_PIPE_READAHEAD=1.
+ * Off, a pipe is read on demand: see `ondemand` in cc9_pfd. */
+static int pfd_readahead = 0;
 static void pfd_ring_init(void){
     static int done = 0; if(done) return; done = 1;
     extern char *getenv(const char *);
     char *e = getenv("CC9_POLL_RING");
+    /* A program that asks for big rings is asking for its pipes to be read
+     * ahead (see pfd_readahead); CC9_PIPE_READAHEAD=0 or 1 says so outright. */
+    { char *ra = getenv("CC9_PIPE_READAHEAD");
+      pfd_readahead = ra && (*ra == '0' || *ra == '1') ? *ra == '1' : e != 0; }
     if(!e) return;
     unsigned long v = 0; for(char *p = e; *p >= '0' && *p <= '9'; p++) v = v*10 + (unsigned)(*p - '0');
     if(v >= 4096 && v <= 64UL*1024*1024){
@@ -465,7 +479,7 @@ static cc9_pfd *ensure(int fd, int start_reader){
 		if(p->rfd < 0) p->rfd = fd;        /* dup exhausted: fall back to the app fd (old behavior) */
 		{ extern long n9_fstat(int, unsigned char *, int);
 		  unsigned char st[256];
-		  p->ondemand = n9_fstat(fd, st, sizeof st) >= 41 && st[2] == '|' && st[3] == 0;
+		  p->ondemand = !pfd_readahead && n9_fstat(fd, st, sizeof st) >= 41 && st[2] == '|' && st[3] == 0;
 		  if(!p->ondemand && start_reader == 2) p->ondemand = 2;
 		  /* a datagram socket is always read one datagram at a time: read ahead
 		   * and two of them sit in the ring as one run of bytes */
@@ -593,8 +607,14 @@ static long poll_read_x(int fd, void *buf, long n, int peek){
 		unsigned avail = ring_avail(p);
 		if(avail > 0){
 			long take = (long)avail < n ? (long)avail : n;
-			for(long i = 0; i < take; i++)
-				d[i] = p->buf[(p->tail + i) % p->bufsz];
+			{	/* out of the ring in at most two runs (it was a byte at a
+				 * time, with a division each: most of the cost of reading
+				 * a large transfer through the ring) */
+				unsigned off = p->tail % p->bufsz;
+				long run = (long)(p->bufsz - off) < take ? (long)(p->bufsz - off) : take;
+				memcpy(d, p->buf + off, (size_t)run);
+				if(take > run) memcpy(d + run, p->buf, (size_t)(take - run));
+			}
 			if(peek){ n9_semrelease(&p->lock, 1); trace("peek", fd, take); return take; }
 			p->tail += (unsigned)take;
 			{	/* a datagram is read whole or cut short: the rest is not the next one */

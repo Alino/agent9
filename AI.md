@@ -12,6 +12,38 @@ The work on this branch was directed by the fork's owner, called the contributor
 
 ## Contributions
 
+### 2026-12-30 — pipe speed: two slowdowns found by benchmark, read-ahead made a choice (Claude Fable 5.2)
+
+**What the contributor asked for.** "Can we mitigate the pipe throughput issue by only changing behavior when a pipe is shared?", then "yes, run the benchmark", then "find why blocking small-message reads got slower, then restore the busy reader performance". The benchmark was the AI's suggestion, in place of guessing at a slowdown nobody had measured.
+
+**What the AI did.** About 60 lines in 4 files:
+
+- `cc9/runtime/fs.c`: a blocking `read` of a pipe made one `stat` after every short read, to see what else was queued; one `stat` now covers up to eight reads.
+- `cc9/runtime/poll.c`: whether a pipe's reader thread reads ahead is the program's choice. Off by default (read on demand, as this branch had it); on for a program run with `CC9_POLL_RING`, or with `CC9_PIPE_READAHEAD=1`. Reads out of the ring copy in two blocks, where upstream's loop copied a byte at a time with a division each.
+- `cc9/runtime/net9.c`: descriptors that were never sockets skip the socket table's lock and scan.
+- `cc9/README.md`: a paragraph on the switch.
+
+"Only when the pipe is shared" was not built: the runtime cannot tell, since a pipe made before a fork is open in the child whether or not the child goes on to read it.
+
+**How it was checked.** A benchmark written for this (a child writes a pipe, the parent reads; not in this tree), on Linux amd64 under hyper9 with KVM, medians of three runs against five of upstream's runtime at `9ffdb9c`:
+
+| Case | Upstream | Before | Now | Now, `CC9_POLL_RING` |
+|---|---|---|---|---|
+| 64-byte messages, blocking read | 30,500 /s | 18,900 /s | 30,800 /s | 31,200 /s |
+| Writer held up, reader busy 2 s | 0.62 s (with ring) | 2.03 s | 2.03 s | 0.73 s |
+| Bulk, event loop, 64 KB writes | 50 MB/s | 204 MB/s | 205 MB/s | 168 MB/s |
+| 64-byte messages, event loop | 3,100 /s | 9,200 /s | 9,890 /s | 3,270 /s |
+
+Upstream's suite passes 11 of 11 and `pollring_gate` 6 of 6. CPython's regression suite: arm64 on macOS 407 files pass and the same 24 fail; amd64 on Linux 402 pass and 29 fail or crash. Not tested: a pipe that two processes read, with read-ahead switched on; that is upstream's behaviour and is expected to lose messages still. Upstream's runtime failed one benchmark case outright (4 KB writes, default ring: end of file after 0 of 64 MB, five runs of five); not investigated.
+
+**Defects in the AI's work, and how each was caught.**
+
+- The `stat` per short read, added earlier on this branch, made small blocking reads 38% slower than upstream. The benchmark caught it.
+- The earlier work asked the socket table about every descriptor polled or read, at two system calls and a 1,024-entry scan each time. With read-ahead on, that made small messages about 25% slower than upstream. The benchmark caught it.
+- The earlier work removed read-ahead for every program, which held a writer up for as long as its reader was busy (2.03 s against 0.62 s). The contributor asked for the mitigation; with the switch it is 0.73 s, and the remaining gap was not chased.
+- `CC9_POLL_RING` is inherited, so a program that reads a shared pipe and is started by one that sets it gets read-ahead, and the lost messages with it. Known, not addressed.
+- Unexplained: `test_functools` on amd64 died once with a segmentation fault in a threaded test during the loaded full run, and passed 15 runs afterwards. It may or may not be this change.
+
 ### 2026-12-30 — the tree builds on Linux, and `fma` on amd64 (Claude Fable 5.2)
 
 **What the contributor asked for.** "build and test the amd64 branch on yellowfin" (a Linux amd64 host), then "address ... a compiler wrapper". Later: "Split the run time fixes from the Python 3.14 port", which is why this branch holds only `cc9/`; the CPython 3.14 port is on `py314-port`, stacked on this one.

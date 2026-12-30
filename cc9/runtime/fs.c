@@ -238,16 +238,25 @@ long read(int fd, void *buf, size_t n){
 	 * drains "everything written so far" in one call; the bytes a signal handler
 	 * puts on a wakeup pipe). The pipe's stat length is the bytes still queued,
 	 * so after a short read keep taking what is already there; these reads
-	 * cannot block unless another reader gets in first. */
+	 * cannot block unless another reader gets in first.
+	 *
+	 * The stat costs as much as the read, and a stream of small messages paid
+	 * it once a message (a third slower than one read each). So one stat
+	 * covers up to eight reads of what it reported; the count is kept small
+	 * because every read made on an old stat is a chance for another reader
+	 * of the same pipe to have emptied it, and then this one blocks with
+	 * bytes in hand. */
 	if(r>0 && (size_t)r<n){
 		unsigned char st[256];
 		while((size_t)r<n){
 			if(n9_fstat(fd, st, sizeof st) < 41 || st[2] != '|' || st[3] != 0) break;
 			unsigned long q=0; for(int i=7;i>=0;i--) q=(q<<8)|st[33+i];
 			if(q==0) break;
-			long k=n9_pread(fd,(char*)buf+r,(long)(n-(size_t)r < q ? n-(size_t)r : q),-1);
-			if(k<=0) break;
-			r+=k;
+			for(int i=0; i<8 && q>0 && (size_t)r<n; i++){
+				long k=n9_pread(fd,(char*)buf+r,(long)(n-(size_t)r < q ? n-(size_t)r : q),-1);
+				if(k<=0) return r;
+				r+=k; q-=(unsigned long)k;
+			}
 		}
 	}
 	return r; }

@@ -100,7 +100,19 @@ static ns_ent *ns_find(int fd) {
 	return 0;
 }
 
+/* Descriptor numbers that have ever been in the table, set as one goes in and
+ * never cleared. ns_get is asked about every descriptor that is polled or read
+ * through the poll layer, nearly all of them not sockets, and the lock is two
+ * system calls and the table a 1,024-entry scan: on a pipe that was most of
+ * the cost of a small message. A number not marked here is not a socket. (A
+ * socket whose number is being marked by another thread has not been returned
+ * to anyone yet.) */
+#define NS_SEEN 4096
+static unsigned char ns_seen[NS_SEEN / 8];
+static void ns_mark(int fd) { if (fd >= 0 && fd < NS_SEEN) __sync_fetch_and_or(&ns_seen[fd >> 3], (unsigned char)(1 << (fd & 7))); }
+
 static ns_ent *ns_get(int fd) {
+	if (fd < 0 || (fd < NS_SEEN && !(ns_seen[fd >> 3] & (1 << (fd & 7))))) return 0;
 	n9_semacquire(&ns_lock, 1);
 	ns_ent *e = ns_find(fd);
 	n9_semrelease(&ns_lock, 1);
@@ -120,7 +132,7 @@ static ns_ent *ns_new(int fd) {
 	for (int i = 0; i < NS_MAX; i++)
 		if (ns_tab[i].fd < 0) {
 			memset(&ns_tab[i], 0, sizeof ns_tab[i]);
-			ns_tab[i].fd = fd;
+			ns_tab[i].fd = fd; ns_mark(fd);
 			ns_tab[i].ctl = -1;
 			ns_tab[i].lpend = -1;
 			n9_semrelease(&ns_lock, 1);
@@ -258,7 +270,7 @@ void cc9_net_carry_dup(int o, int n) {
 			if (ns_tab[i].fd == -1) { ne = &ns_tab[i]; break; }
 		if (ne) {
 			*ne = *e;
-			ne->fd = n;
+			ne->fd = n; ns_mark(n);
 			ne->acc = 0; ne->lpend = -1; ne->lclosing = 0;
 			ne->lsem = ne->lready = ne->ldone = 0; ne->rdblk = 0;
 			ne->ctl = -1;

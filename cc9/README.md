@@ -239,6 +239,14 @@ Configuration is via environment variables: `CC9_LLVM` (brew llvm `bin`),
 `CC9_LLD` (ld.lld), `CC9_LIBCXX` (from-source libc++ headers), `CC9_LLVMSRC`
 (llvm-project tree).
 
+**Pipes and read-ahead.** By default a pipe is read on demand: the poll
+layer's reader thread takes nothing the program has not asked for, so a pipe
+that several processes read loses nothing. A program run with `CC9_POLL_RING`
+(the ring's growth ceiling, in bytes) has its pipes read ahead into the ring
+instead, so a writer can hand over a large transfer while the reader is busy;
+that is only right for pipes no other process reads. `CC9_PIPE_READAHEAD=1`
+or `=0` chooses outright.
+
 **Building on Linux.** The scripts were written on macOS. On Linux, clang
 searches `/usr/include` even for a bare-metal target, and the build stops in
 glibc's headers. `host/mkwrap.sh LLVM_BIN_DIR WRAP_DIR` makes a directory of
